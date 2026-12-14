@@ -352,6 +352,230 @@ assert.equal(rawSnap.models[0].remainingPercent, 0);
   assert.deepEqual(localLsCalls, ['standby1@example.com', 'standby1@example.com'], '切号延迟同步应重试本地 LS');
   assert.equal(cloudCalls.length, 0, '切号延迟同步全程不发外网直连');
 
+  // Q8a: resolveEffectiveUsage 对超过 24h 的陈旧缓存不伪造 100% 已重置
+  const staleSnap = {
+    minRemainingPercent: 20,
+    updatedAt: now - 36 * 3600_000,
+    tierId: 'PRO',
+    models: [
+      { label: 'Gemini 5h', modelId: 'gemini:5h', remainingPercent: 20, resetTime: '2026-11-25T10:00:00Z' },
+    ],
+  };
+  const effStale = qoMod.resolveEffectiveUsage(staleSnap, now);
+  assert.equal(effStale.models[0].remainingPercent, 20, '超过 24h 的陈旧缓存不得伪造回血成 100%');
+  assert.equal(effStale.minRemainingPercent, 20);
+
+  // Q8b: 单号手动刷新非活跃号传 forceTierRefresh=true 且 await globalState.update 落盘
+  storeMap.set('currentEmail', 'cur@example.com');
+  let capturedOpts = null;
+  let usageCacheSaved = false;
+  mockCtx.globalState.update = async (k, v) => {
+    await new Promise((r) => setTimeout(r, 15));
+    if (k === 'usageCache') usageCacheSaved = true;
+    if (v === undefined) storeMap.delete(k);
+    else storeMap.set(k, v);
+  };
+  usageService.fetchUsage = async (_acc, opts) => {
+    capturedOpts = opts;
+    return {
+      minRemainingPercent: 100,
+      updatedAt: Date.now(),
+      tierId: 'FREE',
+      tierCheckedAt: Date.now(),
+      models: [{ label: 'Gemini 周额度', modelId: 'gemini:weekly', remainingPercent: 100 }],
+    };
+  };
+  orchestrator._usageCache.set('standby1@example.com', {
+    minRemainingPercent: 100,
+    updatedAt: Date.now() - 10_000,
+    tierId: 'Google AI Ultra',
+    tierCheckedAt: Date.now() - 10_000,
+    availableAICredits: 500,
+    models: [{ label: 'Gemini 周额度', modelId: 'gemini:weekly', remainingPercent: 100 }],
+  });
+  await orchestrator.refreshOneAccountUsage('standby1@example.com');
+  assert.equal(capturedOpts?.forceTierRefresh, true, '单号手动刷新必须传 forceTierRefresh=true');
+  assert.equal(usageCacheSaved, true, 'refreshOneAccountUsage 返回前必须 await usageCache 落盘');
+
+  // Q7: fetchUsageFromLocalLs 穿透前 5 个 ECONNREFUSED 僵尸 hub 命中第 6 个存活 hub
+  const origLocalLs = require(path.join(root, 'out', 'usageService.js')).fetchUsageFromLocalLs;
+  delete require.cache[require.resolve(path.join(root, 'out', 'usageService.js'))];
+  const freshUsageSvc = require(path.join(root, 'out', 'usageService.js'));
+  const zombieHubs = Array.from({ length: 5 }, (_, idx) => ({
+    fileName: 'hub_dead_' + idx + '.json', pid: 90000 + idx, httpPort: 41000 + idx, csrfToken: 'dead', lsVersion: '2.31.0', mtimeMs: Date.now() - idx * 100,
+  }));
+  const liveHub = { fileName: 'hub_live.json', pid: process.pid, httpPort: 42000, csrfToken: 'live', lsVersion: '2.40.0', mtimeMs: Date.now() - 9999 };
+  const lsRes = await freshUsageSvc.fetchUsageFromLocalLs('cur@example.com', {
+    discoverHubs: () => [...zombieHubs, liveHub],
+    rpcPost: async (hub, method) => {
+      if (hub.httpPort < 42000) throw new Error('connect ECONNREFUSED 127.0.0.1:' + hub.httpPort);
+      if (method === 'GetUserStatus') return { userStatus: { email: 'cur@example.com', userTier: { id: 'free-tier', name: 'FREE' } } };
+      if (method === 'RetrieveUserQuotaSummary') return { response: { groups: [{ buckets: [{ bucketId: 'gemini-weekly', remainingFraction: 1 }] }] } };
+      throw new Error('unexpected ' + method);
+    },
+  });
+  assert.ok(lsRes && lsRes.tierId === 'FREE' && typeof lsRes.tierCheckedAt === 'number', 'fetchUsageFromLocalLs 必须穿透前 5 个死 hub 命中存活 hub 并写 tierCheckedAt');
+
+  // Q6: fetchUsage 档位刷新策略（走 httpClient.httpRequest：强制重拉 / TTL 过期重拉 / TTL 内跳过 / free-tier 不多余查积分）
+  assert.equal(typeof freshUsageSvc.TIER_REFRESH_TTL_MS, 'number', '必须导出 TIER_REFRESH_TTL_MS');
+  const httpClientMod = require(path.join(root, 'out', 'httpClient.js'));
+  let loadCodeAssistCount = 0;
+  let prodLoadCodeAssistCount = 0;
+  let mockPaidTier = undefined;
+  const origHttpReq = httpClientMod.httpRequest;
+  httpClientMod.httpRequest = async (url) => {
+    const u = String(url);
+    if (u.includes('loadCodeAssist')) {
+      loadCodeAssistCount++;
+      if (u.includes('cloudcode-pa.googleapis.com') && !u.includes('daily-cloudcode-pa')) prodLoadCodeAssistCount++;
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({
+          currentTier: { id: 'free-tier', name: 'Antigravity' },
+          ...(mockPaidTier ? { paidTier: mockPaidTier } : {}),
+          cloudaicompanionProject: 'aicode-consumers',
+        }),
+      };
+    }
+    if (u.includes('retrieveUserQuotaSummary')) {
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ groups: [{ buckets: [{ bucketId: 'gemini-weekly', remainingFraction: 1, resetTime: '2026-12-21T16:59:23Z' }] }] }),
+      };
+    }
+    throw new Error('unexpected httpRequest: ' + u);
+  };
+  try {
+    const testAcc = {
+      email: 'tierdrop@example.com',
+      accessToken: 'ya29.valid-test',
+      refreshToken: '1//rt',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      projectId: 'aicode-consumers',
+    };
+    // 6a: forceTierRefresh=true 即使有 projectId + existingTierId + fresh tierCheckedAt 也必须重拉并降级为 FREE 且清旧积分
+    loadCodeAssistCount = 0; prodLoadCodeAssistCount = 0; mockPaidTier = undefined;
+    const sForce = await freshUsageSvc.fetchUsage(testAcc, {
+      existingTierId: 'Google AI Ultra',
+      existingCredits: 999,
+      existingTierCheckedAt: Date.now() - 1000,
+      forceTierRefresh: true,
+    });
+    assert.equal(loadCodeAssistCount, 1, 'forceTierRefresh=true 必须调用 loadCodeAssist');
+    assert.equal(sForce.tierId, 'FREE', 'Ultra 掉级后必须更新为 FREE');
+    assert.equal(sForce.availableAICredits, undefined, '降为 FREE 后必须清除旧积分');
+    assert.ok(typeof sForce.tierCheckedAt === 'number', '应记录 tierCheckedAt');
+
+    // 6b: 非强制刷新但 tierCheckedAt 缺失或超 TTL -> 必须重拉
+    loadCodeAssistCount = 0; prodLoadCodeAssistCount = 0;
+    const sExpired = await freshUsageSvc.fetchUsage(testAcc, {
+      existingTierId: 'Google AI Ultra',
+      existingTierCheckedAt: Date.now() - freshUsageSvc.TIER_REFRESH_TTL_MS - 10_000,
+      forceTierRefresh: false,
+    });
+    assert.equal(loadCodeAssistCount, 1, 'tierCheckedAt 超过 TTL 必须重新核对档位');
+    assert.equal(sExpired.tierId, 'FREE');
+
+    // 6c: 非强制刷新且 tierCheckedAt 在 TTL 内 -> 跳过 loadCodeAssist 省请求
+    loadCodeAssistCount = 0; prodLoadCodeAssistCount = 0;
+    const sCached = await freshUsageSvc.fetchUsage(testAcc, {
+      existingTierId: 'Google AI Pro',
+      existingCredits: 50,
+      existingTierCheckedAt: Date.now() - 60_000,
+      forceTierRefresh: false,
+    });
+    assert.equal(loadCodeAssistCount, 0, 'TTL 内批量刷新应跳过 loadCodeAssist 省请求');
+    assert.equal(sCached.tierId, 'Google AI Pro');
+    assert.equal(sCached.availableAICredits, 50);
+
+    // 6d: paidTier 为 free-tier / Antigravity Starter Quota 时不得多余请求 prod cloudcode-pa 查积分
+    loadCodeAssistCount = 0; prodLoadCodeAssistCount = 0;
+    mockPaidTier = { id: 'free-tier', name: 'Antigravity Starter Quota' };
+    const sStarter = await freshUsageSvc.fetchUsage(testAcc, {
+      existingTierId: 'Google AI Ultra',
+      existingCredits: 999,
+      forceTierRefresh: true,
+    });
+    assert.equal(loadCodeAssistCount, 1, 'free-tier/Starter 不应发第二次 loadCodeAssist 查积分');
+    assert.equal(prodLoadCodeAssistCount, 0, 'free-tier/Starter 不应命中 prod cloudcode-pa');
+    assert.equal(sStarter.tierId, 'Antigravity Starter Quota');
+    assert.equal(sStarter.availableAICredits, undefined, 'Starter 降级应清除旧积分');
+  } finally {
+    httpClientMod.httpRequest = origHttpReq;
+  }
+
+  // Q10a-c: 真实本地 HTTP 桩验证 gzip 解压、断连 freshConnection 重试与硬超时不挂死
+  const http = require('http');
+  const zlib = require('zlib');
+  let dropCalls = 0;
+  let retryHadConnClose = false;
+  const localSrv = http.createServer((req, res) => {
+    if (req.url === '/gzip') {
+      const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true, msg: 'hello-gzip' }), 'utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+      res.end(payload);
+      return;
+    }
+    if (req.url === '/drop-once') {
+      dropCalls++;
+      if (dropCalls === 1) { req.socket.destroy(); return; }
+      retryHadConnClose = String(req.headers.connection || '').toLowerCase() === 'close';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ groups: [{ buckets: [{ bucketId: 'gemini-weekly', remainingFraction: 0.8 }] }] }));
+      return;
+    }
+    if (req.url === '/hang') {
+      // 故意永不回包，验证硬超时不会无限挂起
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => localSrv.listen(0, '127.0.0.1', r));
+  const srvPort = localSrv.address().port;
+  try {
+    // 10a: httpClient 自动解压 gzip
+    const gzRes = await httpClientMod.httpRequest('http://127.0.0.1:' + srvPort + '/gzip', {
+      method: 'GET', headers: { 'Accept-Encoding': 'gzip, deflate, br' }, timeoutMs: 2000,
+    });
+    assert.equal(gzRes.status, 200);
+    assert.equal(JSON.parse(gzRes.body).msg, 'hello-gzip', 'httpClient 必须自动解压 gzip 响应体');
+
+    // 10b: cloudCodeFetch 对瞬态断连自动带 freshConnection 重试成功
+    assert.equal(typeof freshUsageSvc.cloudCodePostForTest, 'function', 'usageService 应导出 cloudCodePostForTest 用于传输层回归');
+    const retryBody = await freshUsageSvc.cloudCodePostForTest(
+      'http://127.0.0.1:' + srvPort + '/drop-once',
+      {},
+      'ya29.test',
+      {},
+      { maxRetries: 2, timeoutMs: 1500, retryDelayMs: 20 },
+    );
+    assert.equal(dropCalls, 2, '瞬态断连后必须自动重试一次');
+    assert.equal(retryHadConnClose, true, '瞬态断连重试必须带 Connection: close');
+    assert.ok(Array.isArray(retryBody.groups), '重试后应解析返回 JSON');
+
+    // 10c: 黑洞挂起必须在 timeoutMs 内硬超时 reject
+    const tHang = Date.now();
+    let hangErr = null;
+    try {
+      await freshUsageSvc.cloudCodePostForTest(
+        'http://127.0.0.1:' + srvPort + '/hang',
+        {},
+        'ya29.test',
+        {},
+        { maxRetries: 1, timeoutMs: 250, retryDelayMs: 10 },
+      );
+    } catch (e) { hangErr = e; }
+    const hangElapsed = Date.now() - tHang;
+    assert.ok(hangErr, '黑洞挂起必须 reject 而不能成功');
+    assert.ok(hangElapsed < 1500, '黑洞挂起必须在硬超时内退出，实际 ' + hangElapsed + 'ms');
+  } finally {
+    localSrv.closeAllConnections?.();
+    await new Promise((r) => localSrv.close(r));
+  }
+
+  void origLocalLs;
   orchestrator.dispose();
   accountStore.dispose();
   console.log('POLLING_SANDBOX_OK');
@@ -367,13 +591,39 @@ try {
     env: { ...process.env, KITE_SHARED_DIR: path.join(sandboxDir, 'shared'), KITE_MASTER_KEY_FILE: '' },
     encoding: 'utf8',
   });
-  gate('Q3-Q5 隔离沙箱实测本地 LS 零外网读配额、防串号、跳过 banned 与失焦休眠唤醒', out.includes('POLLING_SANDBOX_OK'), out.trim());
+  gate('Q3-Q8/Q10 隔离沙箱实测本地 LS 穿透死Hub、档位TTL/强刷/Starter去重、gzip解压与防挂死硬超时', out.includes('POLLING_SANDBOX_OK'), out.trim());
 } catch (err) {
   const detail = err?.stderr ? String(err.stderr).trim() : (err instanceof Error ? err.message : String(err));
-  gate('Q3-Q5 隔离沙箱实测本地 LS 零外网读配额、防串号、跳过 banned 与失焦休眠唤醒', false, detail.split(/\r?\n/)[0]);
+  gate('Q3-Q8/Q10 隔离沙箱实测本地 LS 穿透死Hub、档位TTL/强刷/Starter去重、gzip解压与防挂死硬超时', false, detail.split(/\r?\n/)[0]);
 } finally {
   fs.rmSync(sandboxDir, { recursive: true, force: true });
 }
+
+// ── Q9 侧栏重载保留 loadError、单号刷新结果反馈与卡片新鲜度提示 ──
+const cssText = read('resources/webview/main.css');
+const q9PushKeepsLoadError = /getUsageError\?\.\(a\.email\)\s*\?\?\s*usage\?\.loadError/.test(sidebarProvSrc);
+const q9SingleRefreshToast = /_refreshUsage\([\s\S]{0,750}refreshOneFailed/.test(sidebarProvSrc);
+const q9FriendlyTierToast = /_refreshUsage\([\s\S]{0,750}displayTierLabel/.test(sidebarProvSrc);
+const q9CardFreshnessUi = sidebarJs.includes('quota-sync-note')
+  && cssText.includes('.quota-sync-note')
+  && cssText.includes('.quota-sync-note.is-stale');
+const q9StaleErrShowsAge = /if\s*\(a\._usageError\)[\s\S]{0,220}isStaleUsage\s*\?\s*formatRelativeSync/.test(sidebarJs);
+gate(
+  'Q9 侧栏重载保留 usage.loadError、单号刷新失败/简明变档提示、带错过期缓存显示天数',
+  q9PushKeepsLoadError && q9SingleRefreshToast && q9FriendlyTierToast && q9CardFreshnessUi && q9StaleErrShowsAge,
+  `pushLoadErr=${q9PushKeepsLoadError}, singleToast=${q9SingleRefreshToast}, friendlyTier=${q9FriendlyTierToast}, cardFreshness=${q9CardFreshnessUi}, staleErrAge=${q9StaleErrShowsAge}`,
+);
+
+// ── Q10d 静态防回归：usageService 弃用裸 fetch、quotaOrchestrator 含全链路日志与并发防重入 ──
+const q10NoBareFetch = !/\bawait\s+fetch\s*\(/.test(usageSvcSrc) && usageSvcSrc.includes("from './httpClient'");
+const q10StageLogs = orchestratorSrc.includes("'usage.refresh.start'")
+  && orchestratorSrc.includes("'usage.refresh.ok'")
+  && orchestratorSrc.includes('_inFlightByEmail');
+gate(
+  'Q10d usageService 全面走 httpClient 硬超时通道（无裸 fetch），编排器带阶段日志与单号防重入',
+  q10NoBareFetch && q10StageLogs,
+  `noBareFetch=${q10NoBareFetch}, stageLogsAndDedup=${q10StageLogs}`,
+);
 
 console.log(`\n配额刷新与本机 LS 读取门控结果: ${passed} 通过, ${failed} 失败`);
 process.exit(failed > 0 ? 1 : 0);

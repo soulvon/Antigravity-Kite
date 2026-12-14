@@ -1,17 +1,10 @@
-/**
- * 安全 HTTP 客户端与文件下载原语（零 vscode 依赖）
- *
- * 特点：
- * - 统一使用 Buffer.concat(chunks).toString('utf8') 收包，避免多字节 UTF-8 截断乱码
- * - 支持相对 Location 重定向；跳转前清除当前 timer 并 res.resume() 排水
- * - 默认阻止 https: 降级重定向至 http:，跨 origin 重定向自动剥离 Authorization 头
- * - downloadToFile 先流写入临时文件、校验 expectedSize，再原子 rename 到目标路径
- */
+/** 安全 HTTP 客户端与文件下载原语（零 vscode 依赖） */
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import { renameWithRetrySync } from './atomicFile';
 
 export interface HttpRequestOptions {
@@ -21,52 +14,21 @@ export interface HttpRequestOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   allowHttpRedirect?: boolean;
+  freshConnection?: boolean;
 }
-
-export interface HttpResponse {
-  status: number;
-  headers: http.IncomingHttpHeaders;
-  body: string;
-}
+export interface HttpResponse { status: number; headers: http.IncomingHttpHeaders; body: string; }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
-const DEFAULT_MAX_REDIRECTS = 5;
 
-function stripAuthorizationHeader(headers: Record<string, string>): Record<string, string> {
+function filterHeaders(headers: Record<string, string>, drop: Set<string>): Record<string, string> {
   const next: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === 'authorization') continue;
-    next[k] = v;
-  }
+  for (const [k, v] of Object.entries(headers)) if (!drop.has(k.toLowerCase())) next[k] = v;
   return next;
 }
 
-function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
-  const next: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    const low = k.toLowerCase();
-    if (low === 'content-length' || low === 'content-type') continue;
-    next[k] = v;
-  }
-  return next;
-}
-
-function hasHeader(headers: Record<string, string>, name: string): boolean {
-  const target = name.toLowerCase();
-  return Object.keys(headers).some((k) => k.toLowerCase() === target);
-}
-
-function resolveRedirectTarget(
-  currentUrl: URL,
-  location: string,
-  allowHttpRedirect: boolean,
-): URL {
+function resolveRedirectTarget(currentUrl: URL, location: string, allowHttpRedirect: boolean): URL {
   const nextUrl = new URL(location, currentUrl);
-  if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-    throw new Error(`Unsupported redirect protocol: ${nextUrl.protocol}`);
-  }
+  if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') throw new Error(`Unsupported redirect protocol: ${nextUrl.protocol}`);
   if (currentUrl.protocol === 'https:' && nextUrl.protocol === 'http:' && !allowHttpRedirect) {
     throw new Error(`Blocked insecure HTTPS -> HTTP redirect to ${nextUrl.origin}`);
   }
@@ -74,66 +36,60 @@ function resolveRedirectTarget(
 }
 
 function safeUnlink(filePath: string): void {
-  try {
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== 'ENOENT') {
+  try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       console.warn(`[httpClient] Failed to remove temp file ${filePath}:`, err instanceof Error ? err.message : String(err));
     }
   }
 }
 
-export async function httpRequest(url: string, opts: HttpRequestOptions = {}): Promise<HttpResponse> {
-  const method = opts.method ?? 'GET';
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const allowHttpRedirect = opts.allowHttpRedirect ?? false;
-  const baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+const CROSS_ORIGIN_DROP_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
-  const execute = (
-    targetUrl: URL,
-    reqMethod: 'GET' | 'POST',
-    reqHeaders: Record<string, string>,
-    reqBody: string | Buffer | undefined,
-    redirectsLeft: number,
-  ): Promise<HttpResponse> => {
-    return new Promise((resolve, reject) => {
-      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
-        reject(new Error(`Unsupported protocol: ${targetUrl.protocol}`));
-        return;
-      }
+function destroyQuietly(res: http.IncomingMessage): void {
+  res.on('error', () => {});
+  res.destroy();
+}
 
-      const headersToSend: Record<string, string> = { ...reqHeaders };
+function withStream<T>(
+  url: string,
+  opts: {
+    method: 'GET' | 'POST';
+    headers: Record<string, string>;
+    body?: string | Buffer;
+    timeoutMs: number;
+    maxRedirects: number;
+    allowHttpRedirect: boolean;
+    freshConnection?: boolean;
+    timeoutLabel: string;
+  },
+  consume: (
+    res: http.IncomingMessage,
+    ctx: { clearTimer: () => void; setOnAbort: (fn: (err: unknown) => void) => void },
+    resolve: (val: T) => void,
+    reject: (err: unknown) => void,
+  ) => void,
+): Promise<T> {
+  const step = (targetUrl: URL, reqMethod: 'GET' | 'POST', reqHeaders: Record<string, string>, reqBody: string | Buffer | undefined, left: number): Promise<T> =>
+    new Promise((resolve, reject) => {
+      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') { reject(new Error(`Unsupported protocol: ${targetUrl.protocol}`)); return; }
+      const headersToSend: Record<string, string> = opts.freshConnection
+        ? { ...filterHeaders(reqHeaders, new Set(['connection'])), Connection: 'close' }
+        : { ...reqHeaders };
       let payloadBuf: Buffer | undefined;
       if (reqBody !== undefined && reqMethod === 'POST') {
         payloadBuf = Buffer.isBuffer(reqBody) ? reqBody : Buffer.from(reqBody, 'utf8');
-        if (!hasHeader(headersToSend, 'content-length')) {
+        if (!Object.keys(headersToSend).some((k) => k.toLowerCase() === 'content-length')) {
           headersToSend['Content-Length'] = String(payloadBuf.length);
         }
       }
-
       let settled = false;
+      let onAbort: ((err: unknown) => void) | null = null;
       let timer: NodeJS.Timeout | null = null;
-      const clearTimer = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      };
-      const finishOk = (val: HttpResponse) => {
-        if (settled) return;
-        settled = true;
-        clearTimer();
-        resolve(val);
-      };
-      const finishErr = (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimer();
-        reject(err);
+      const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+      const fail = (err: unknown) => {
+        if (!settled) { settled = true; clearTimer(); reject(err); }
+        else onAbort?.(err);
       };
 
       const onResponse = (res: http.IncomingMessage) => {
@@ -141,234 +97,151 @@ export async function httpRequest(url: string, opts: HttpRequestOptions = {}): P
         const location = res.headers.location;
         if (REDIRECT_STATUSES.has(status) && location) {
           clearTimer();
+          res.on('error', () => {});
           res.resume();
-          if (redirectsLeft <= 0) {
-            finishErr(new Error('Too many redirects'));
-            return;
-          }
+          if (left <= 0) { fail(new Error('Too many redirects')); return; }
           let nextUrl: URL;
-          try {
-            nextUrl = resolveRedirectTarget(targetUrl, location, allowHttpRedirect);
-          } catch (err) {
-            finishErr(err);
-            return;
-          }
-          let nextHeaders = nextUrl.origin !== targetUrl.origin
-            ? stripAuthorizationHeader(reqHeaders)
-            : { ...reqHeaders };
-          const switchToGet = reqMethod === 'POST' && (status === 301 || status === 302 || status === 303);
-          const nextMethod: 'GET' | 'POST' = switchToGet ? 'GET' : reqMethod;
-          const nextBody = switchToGet ? undefined : reqBody;
-          if (switchToGet) {
-            nextHeaders = stripBodyHeaders(nextHeaders);
-          }
+          try { nextUrl = resolveRedirectTarget(targetUrl, location, opts.allowHttpRedirect); }
+          catch (err) { fail(err); return; }
+          let nextHeaders = nextUrl.origin !== targetUrl.origin ? filterHeaders(reqHeaders, CROSS_ORIGIN_DROP_HEADERS) : { ...reqHeaders };
+          const toGet = reqMethod === 'POST' && (status === 301 || status === 302 || status === 303);
+          if (toGet) nextHeaders = filterHeaders(nextHeaders, new Set(['content-length', 'content-type']));
           settled = true;
-          execute(nextUrl, nextMethod, nextHeaders, nextBody, redirectsLeft - 1).then(resolve, reject);
+          step(nextUrl, toGet ? 'GET' : reqMethod, nextHeaders, toGet ? undefined : reqBody, left - 1).then(resolve, reject);
           return;
         }
-
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
-        res.on('end', () => {
-          finishOk({
-            status,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf8'),
-          });
-        });
-        res.on('error', finishErr);
+        settled = true;
+        consume(res, { clearTimer, setOnAbort: (fn) => { onAbort = fn; } }, resolve, reject);
       };
 
-      const req = targetUrl.protocol === 'https:'
-        ? https.request(targetUrl, { method: reqMethod, headers: headersToSend }, onResponse)
-        : http.request(targetUrl, { method: reqMethod, headers: headersToSend }, onResponse);
-
+      const mod = targetUrl.protocol === 'https:' ? https : http;
+      const req = mod.request(targetUrl, { method: reqMethod, headers: headersToSend }, onResponse);
       timer = setTimeout(() => {
-        const timeoutErr = new Error(`Request timeout after ${timeoutMs}ms`);
-        req.destroy(timeoutErr);
-        finishErr(timeoutErr);
-      }, timeoutMs);
-
-      req.on('error', finishErr);
-      if (payloadBuf !== undefined) {
-        req.write(payloadBuf);
-      }
+        const err = new Error(`${opts.timeoutLabel} timeout after ${opts.timeoutMs}ms`) as NodeJS.ErrnoException;
+        err.code = 'ETIMEDOUT';
+        req.destroy(err);
+        fail(err);
+      }, opts.timeoutMs);
+      req.on('error', fail);
+      if (payloadBuf !== undefined) req.write(payloadBuf);
       req.end();
     });
-  };
 
-  return execute(new URL(url), method, baseHeaders, opts.body, maxRedirects);
+  return step(new URL(url), opts.method, { ...opts.headers }, opts.body, opts.maxRedirects);
 }
 
-export async function downloadToFile(
+function decodeResponseBody(raw: Buffer, contentEncoding: string | string[] | undefined): string {
+  if (raw.length === 0) return '';
+  const encRaw = Array.isArray(contentEncoding) ? contentEncoding[0] : contentEncoding;
+  const enc = typeof encRaw === 'string' ? encRaw.split(',')[0].trim().toLowerCase() : '';
+  if (!enc || enc === 'identity') return raw.toString('utf8');
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(raw).toString('utf8');
+    if (enc === 'br') return zlib.brotliDecompressSync(raw).toString('utf8');
+    if (enc === 'deflate') {
+      try { return zlib.inflateSync(raw).toString('utf8'); }
+      catch { return zlib.inflateRawSync(raw).toString('utf8'); }
+    }
+  } catch (err) {
+    console.warn(`[httpClient] Failed to decode ${enc} response body, falling back to utf8:`, err instanceof Error ? err.message : String(err));
+  }
+  return raw.toString('utf8');
+}
+
+export function httpRequest(url: string, opts: HttpRequestOptions = {}): Promise<HttpResponse> {
+  return withStream<HttpResponse>(url, {
+    method: opts.method ?? 'GET',
+    headers: opts.headers ?? {},
+    body: opts.body,
+    timeoutMs: opts.timeoutMs ?? 15_000,
+    maxRedirects: opts.maxRedirects ?? 5,
+    allowHttpRedirect: opts.allowHttpRedirect ?? false,
+    freshConnection: opts.freshConnection === true,
+    timeoutLabel: 'Request',
+  }, (res, { clearTimer, setOnAbort }, resolve, reject) => {
+    let done = false;
+    const chunks: Buffer[] = [];
+    const fail = (err: unknown) => { if (!done) { done = true; clearTimer(); destroyQuietly(res); reject(err); } };
+    setOnAbort(fail);
+    res.on('data', (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    res.on('end', () => {
+      if (!done) {
+        done = true;
+        clearTimer();
+        const body = decodeResponseBody(Buffer.concat(chunks), res.headers['content-encoding']);
+        resolve({ status: res.statusCode || 0, headers: res.headers, body });
+      }
+    });
+    res.on('error', fail);
+  });
+}
+
+export function downloadToFile(
   url: string,
   destPath: string,
-  opts: {
-    headers?: Record<string, string>;
-    timeoutMs?: number;
-    maxRedirects?: number;
-    expectedSize?: number;
-    allowHttpRedirect?: boolean;
-  } = {},
+  opts: { headers?: Record<string, string>; timeoutMs?: number; maxRedirects?: number; expectedSize?: number; allowHttpRedirect?: boolean } = {},
 ): Promise<{ bytes: number }> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
-  const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const allowHttpRedirect = opts.allowHttpRedirect ?? false;
-  const baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  return withStream<{ bytes: number }>(url, {
+    method: 'GET',
+    headers: opts.headers ?? {},
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    maxRedirects: opts.maxRedirects ?? 5,
+    allowHttpRedirect: opts.allowHttpRedirect ?? false,
+    timeoutLabel: 'Download',
+  }, (res, { clearTimer, setOnAbort }, resolve, reject) => {
+    const status = res.statusCode || 0;
+    if (status !== 200) { clearTimer(); destroyQuietly(res); reject(new Error(`Download failed: HTTP ${status}`)); return; }
+    let settled = false;
+    let tmpPath: string | null = null;
+    let fileStream: fs.WriteStream | null = null;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      destroyQuietly(res);
+      const cleanPath = tmpPath;
+      tmpPath = null;
+      if (fileStream) {
+        const s = fileStream;
+        fileStream = null;
+        if (s.closed || s.destroyed) { if (cleanPath) safeUnlink(cleanPath); }
+        else { s.once('close', () => { if (cleanPath) safeUnlink(cleanPath); }); s.destroy(); }
+      } else if (cleanPath) safeUnlink(cleanPath);
+      reject(err);
+    };
+    setOnAbort(fail);
 
-  const execute = (
-    targetUrl: URL,
-    reqHeaders: Record<string, string>,
-    redirectsLeft: number,
-  ): Promise<{ bytes: number }> => {
-    return new Promise((resolve, reject) => {
-      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
-        reject(new Error(`Unsupported protocol: ${targetUrl.protocol}`));
-        return;
-      }
+    try { fs.mkdirSync(path.dirname(destPath), { recursive: true }); }
+    catch (err) { fail(err); return; }
 
-      let settled = false;
-      let timer: NodeJS.Timeout | null = null;
-      let tmpPath: string | null = null;
-      let fileStream: fs.WriteStream | null = null;
+    tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    fileStream = fs.createWriteStream(tmpPath);
+    let receivedBytes = 0;
+    res.on('data', (c: Buffer | string) => { receivedBytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c); });
+    res.on('error', fail);
+    fileStream.on('error', fail);
+    res.pipe(fileStream);
 
-      const clearTimer = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      };
-      const finishOk = (bytes: number) => {
+    fileStream.on('finish', () => {
+      clearTimer();
+      const s = fileStream;
+      fileStream = null;
+      const finalize = () => {
         if (settled) return;
-        settled = true;
-        clearTimer();
-        resolve({ bytes });
-      };
-      const finishErr = (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimer();
-        const pathToClean = tmpPath;
-        tmpPath = null;
-        if (fileStream) {
-          const streamToClose = fileStream;
-          fileStream = null;
-          streamToClose.once('close', () => {
-            if (pathToClean) safeUnlink(pathToClean);
-          });
-          streamToClose.destroy();
-        } else if (pathToClean) {
-          safeUnlink(pathToClean);
+        if (!tmpPath) { fail(new Error('Download temp path missing')); return; }
+        if (receivedBytes <= 0) { fail(new Error('Downloaded file is empty (0 bytes)')); return; }
+        if (typeof opts.expectedSize === 'number' && opts.expectedSize > 0 && receivedBytes !== opts.expectedSize) {
+          fail(new Error(`Downloaded size mismatch: expected ${opts.expectedSize}, got ${receivedBytes}`)); return;
         }
-        reject(err);
-      };
-
-      const onResponse = (res: http.IncomingMessage) => {
-        const status = res.statusCode || 0;
-        const location = res.headers.location;
-
-        if (REDIRECT_STATUSES.has(status) && location) {
-          clearTimer();
-          res.resume();
-          if (redirectsLeft <= 0) {
-            finishErr(new Error('Too many redirects'));
-            return;
-          }
-          let nextUrl: URL;
-          try {
-            nextUrl = resolveRedirectTarget(targetUrl, location, allowHttpRedirect);
-          } catch (err) {
-            finishErr(err);
-            return;
-          }
-          const nextHeaders = nextUrl.origin !== targetUrl.origin
-            ? stripAuthorizationHeader(reqHeaders)
-            : { ...reqHeaders };
-          settled = true;
-          execute(nextUrl, nextHeaders, redirectsLeft - 1).then(resolve, reject);
-          return;
-        }
-
-        if (status !== 200) {
-          clearTimer();
-          res.resume();
-          finishErr(new Error(`Download failed: HTTP ${status}`));
-          return;
-        }
-
         try {
-          fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        } catch (err) {
-          res.resume();
-          finishErr(err);
-          return;
-        }
-
-        tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-        fileStream = fs.createWriteStream(tmpPath);
-        let receivedBytes = 0;
-
-        res.on('data', (chunk: Buffer | string) => {
-          receivedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
-        });
-        res.on('error', finishErr);
-        fileStream.on('error', finishErr);
-
-        res.pipe(fileStream);
-
-        fileStream.on('finish', () => {
-          clearTimer();
-          const streamRef = fileStream;
-          fileStream = null;
-          const finalize = () => {
-            if (settled) return;
-            if (!tmpPath) {
-              finishErr(new Error('Download temp path missing'));
-              return;
-            }
-            if (receivedBytes <= 0) {
-              finishErr(new Error('Downloaded file is empty (0 bytes)'));
-              return;
-            }
-            if (typeof opts.expectedSize === 'number' && opts.expectedSize > 0 && receivedBytes !== opts.expectedSize) {
-              finishErr(new Error(`Downloaded size mismatch: expected ${opts.expectedSize}, got ${receivedBytes}`));
-              return;
-            }
-            try {
-              renameWithRetrySync(tmpPath, destPath);
-              tmpPath = null;
-              finishOk(receivedBytes);
-            } catch (err) {
-              finishErr(err);
-            }
-          };
-
-          if (streamRef) {
-            streamRef.close((closeErr) => {
-              if (closeErr) finishErr(closeErr);
-              else finalize();
-            });
-          } else {
-            finalize();
-          }
-        });
+          renameWithRetrySync(tmpPath, destPath);
+          tmpPath = null;
+          settled = true;
+          resolve({ bytes: receivedBytes });
+        } catch (err) { fail(err); }
       };
-
-      const req = targetUrl.protocol === 'https:'
-        ? https.get(targetUrl, { headers: reqHeaders }, onResponse)
-        : http.get(targetUrl, { headers: reqHeaders }, onResponse);
-
-      timer = setTimeout(() => {
-        const timeoutErr = new Error(`Download timeout after ${timeoutMs}ms`);
-        req.destroy(timeoutErr);
-        finishErr(timeoutErr);
-      }, timeoutMs);
-
-      req.on('error', finishErr);
+      if (s) s.close((err) => (err ? fail(err) : finalize()));
+      else finalize();
     });
-  };
-
-  return execute(new URL(url), baseHeaders, maxRedirects);
+  });
 }

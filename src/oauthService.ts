@@ -1,7 +1,4 @@
-/**
- * Google OAuth 登录流程服务
- * 支持本机浏览器自动回调与跨设备（iPad / 手机 / 其他浏览器）复制链接 + 手动粘贴回调 URL
- */
+/** Google OAuth 登录流程服务：支持本机回调与跨设备复制链接 + 手动粘贴回调 URL */
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as http from 'http';
@@ -10,90 +7,43 @@ import { t } from './i18n';
 import { logWarn } from './logger';
 import { httpRequest } from './httpClient';
 import {
-  OAUTH_CLIENT_ID,
-  OAUTH_CLIENT_SECRET,
-  OAUTH_SCOPES,
-  OAUTH_TOKEN_URL,
-  OAUTH_AUTH_URL,
-  computeTokenFingerprint,
-  fetchGoogleUserInfo,
+  OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_SCOPES, OAUTH_TOKEN_URL, OAUTH_AUTH_URL,
+  computeTokenFingerprint, fetchGoogleUserInfo,
 } from './googleOAuth';
 
-const CALLBACK_PORT_START = 11451;
-const CALLBACK_PORT_RANGE = 100;
-const OAUTH_TIMEOUT_MS = 10 * 60 * 1000;
+const CALLBACK_PORT_START = 11451, CALLBACK_PORT_RANGE = 100, OAUTH_TIMEOUT_MS = 10 * 60 * 1000;
 
 export class OAuthCancelledError extends Error {
-  constructor() {
-    super(t('oauthCancelled'));
-    this.name = 'OAuthCancelledError';
-  }
+  constructor() { super(t('oauthCancelled')); this.name = 'OAuthCancelledError'; }
 }
-
-export function isOAuthCancelledError(err: unknown): boolean {
-  return err instanceof OAuthCancelledError || (err instanceof Error && err.name === 'OAuthCancelledError');
-}
+export const isOAuthCancelledError = (err: unknown): boolean =>
+  err instanceof OAuthCancelledError || (err instanceof Error && err.name === 'OAuthCancelledError');
 
 export interface ParsedOAuthCallback {
-  ok: boolean;
-  code?: string;
-  state?: string;
-  oauthError?: string;
+  ok: boolean; code?: string; state?: string; oauthError?: string;
   reason?: 'empty' | 'auth_url_not_callback' | 'oauth_error' | 'missing_code' | 'invalid_url';
 }
-
-export interface OAuthSessionOptions {
-  openBrowser?: boolean;
-  timeoutMs?: number;
-}
-
+export interface OAuthSessionOptions { openBrowser?: boolean; timeoutMs?: number; }
 export interface OAuthSession {
-  readonly port: number;
-  readonly redirectUri: string;
-  readonly state: string;
-  readonly authUrl: string;
-  readonly promise: Promise<StoredAccount>;
+  readonly port: number; readonly redirectUri: string; readonly state: string;
+  readonly authUrl: string; readonly promise: Promise<StoredAccount>;
   openInBrowser(): Promise<void>;
   submitCallbackUrl(rawInput: string): Promise<StoredAccount>;
   cancel(): void;
 }
 
-function randomState(): string {
-  return crypto.randomBytes(24).toString('hex');
-}
+const escapeHtml = (s: string) =>
+  String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-function successHtml(): string {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${t('oauthSuccessTitle')}</title>
-<style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1a1a2e;color:#eee}.box{max-width:400px;padding:24px;border-radius:12px;background:#16213e;text-align:center}h1{color:#4ade80;margin:0 0 10px;font-size:24px}p{margin:0;opacity:.85}</style></head>
-<body><div class="box"><h1>${t('oauthSuccessTitle')}</h1><p>${t('oauthSuccessDesc')}</p></div></body></html>`;
-}
+const statusPage = (title: string, body: string, color: string) =>
+  `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title><style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1a1a2e;color:#eee}.box{max-width:400px;padding:24px;border-radius:12px;background:#16213e;text-align:center}h1{color:${color};margin:0 0 10px;font-size:24px}p{margin:0;opacity:.85}</style></head><body><div class="box"><h1>${title}</h1><p>${body}</p></div></body></html>`;
 
-function escapeHtml(s: string): string {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+export const failHtml = (message: string): string => statusPage(t('oauthFailTitle'), escapeHtml(message), '#ef4444');
 
-export function failHtml(message: string): string {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${t('oauthFailTitle')}</title>
-<style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1a1a2e;color:#eee}.box{max-width:400px;padding:24px;border-radius:12px;background:#16213e;text-align:center}h1{color:#ef4444;margin:0 0 10px;font-size:24px}p{margin:0;opacity:.85}</style></head>
-<body><div class="box"><h1>${t('oauthFailTitle')}</h1><p>${escapeHtml(message)}</p></div></body></html>`;
-}
-
-/**
- * 解析用户粘贴的 OAuth 回调内容：
- * - 完整回调 URL（如 http://127.0.0.1:11451/callback?state=...&code=...）
- * - 缺协议 loopback URL（如 127.0.0.1:11451/callback?state=...&code=...）
- * - 仅 query 串（如 ?state=...&code=... 或 state=...&code=...）
- */
 export function parseOAuthCallbackInput(rawInput: string): ParsedOAuthCallback {
   const trimmed = String(rawInput || '').trim().replace(/^<+|>+$/g, '').trim();
   if (!trimmed) return { ok: false, reason: 'empty' };
-
-  let params: URLSearchParams | null = null;
+  let params: URLSearchParams;
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -101,250 +51,146 @@ export function parseOAuthCallbackInput(rawInput: string): ParsedOAuthCallback {
         return { ok: false, reason: 'auth_url_not_callback' };
       }
       params = parsed.searchParams;
-    } catch {
-      return { ok: false, reason: 'invalid_url' };
-    }
+    } catch { return { ok: false, reason: 'invalid_url' }; }
   } else if (/^(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(`http://${trimmed}`);
-      params = parsed.searchParams;
-    } catch {
-      return { ok: false, reason: 'invalid_url' };
-    }
+    try { params = new URL(`http://${trimmed}`).searchParams; }
+    catch { return { ok: false, reason: 'invalid_url' }; }
   } else if (trimmed.startsWith('?') || /(?:^|&)(?:code|error)=/i.test(trimmed)) {
     params = new URLSearchParams(trimmed.startsWith('?') ? trimmed.slice(1) : trimmed);
   } else {
     return { ok: false, reason: 'invalid_url' };
   }
-
   const oauthError = params.get('error') || '';
   const state = params.get('state') || undefined;
-  if (oauthError) {
-    return { ok: false, reason: 'oauth_error', oauthError, state };
-  }
+  if (oauthError) return { ok: false, reason: 'oauth_error', oauthError, state };
   const code = params.get('code') || '';
-  if (!code) {
-    return { ok: false, reason: 'missing_code', state };
-  }
-  return { ok: true, code, state };
+  return code ? { ok: true, code, state } : { ok: false, reason: 'missing_code', state };
 }
 
 async function exchangeCodeForAccount(code: string, redirectUri: string): Promise<StoredAccount> {
-  const tokenData = new URLSearchParams({
-    code,
-    client_id: OAUTH_CLIENT_ID,
-    client_secret: OAUTH_CLIENT_SECRET,
-    redirect_uri: redirectUri,
-    grant_type: 'authorization_code',
-  }).toString();
-
   const tokenRes = await httpRequest(OAUTH_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: tokenData,
+    body: new URLSearchParams({
+      code, client_id: OAUTH_CLIENT_ID, client_secret: OAUTH_CLIENT_SECRET, redirect_uri: redirectUri, grant_type: 'authorization_code',
+    }).toString(),
     timeoutMs: 15_000,
   });
-  if (tokenRes.status !== 200) {
-    throw new Error(`Token exchange failed: HTTP ${tokenRes.status}`);
-  }
-
-  const tokenJson = JSON.parse(tokenRes.body) as Record<string, unknown>;
-  const accessToken = typeof tokenJson.access_token === 'string' ? tokenJson.access_token : '';
-  const refreshToken = typeof tokenJson.refresh_token === 'string' ? tokenJson.refresh_token : undefined;
-  const expiresIn = typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : 3600;
-
-  if (!accessToken) {
-    throw new Error(t('oauthNoAccessToken'));
-  }
-
+  if (tokenRes.status !== 200) throw new Error(`Token exchange failed: HTTP ${tokenRes.status}`);
+  const j = JSON.parse(tokenRes.body) as Record<string, unknown>;
+  const accessToken = typeof j.access_token === 'string' ? j.access_token : '';
+  if (!accessToken) throw new Error(t('oauthNoAccessToken'));
   const userInfo = await fetchGoogleUserInfo(accessToken);
-  if (!userInfo) {
-    throw new Error(t('oauthUserInfoFailed', 'request'));
-  }
-
+  if (!userInfo) throw new Error(t('oauthUserInfoFailed', 'request'));
   const email = userInfo.email || '';
-  const name = userInfo.name || email.split('@')[0];
-  if (!email) {
-    throw new Error(t('oauthNoEmail'));
-  }
-
+  if (!email) throw new Error(t('oauthNoEmail'));
   const now = Date.now();
-  const expiresAt = new Date(now + expiresIn * 1000).toISOString();
-
+  const expiresIn = typeof j.expires_in === 'number' && Number.isFinite(j.expires_in) && j.expires_in > 0 ? j.expires_in : 3600;
   return {
-    email,
-    accessToken,
-    refreshToken,
-    expiresAt,
-    name,
-    idToken: typeof tokenJson.id_token === 'string' ? tokenJson.id_token : undefined,
-    verifiedAtHash: computeTokenFingerprint(accessToken),
-    verifiedAt: now,
-    importMeta: {
-      source: 'oauth',
-      importedAt: new Date(now).toISOString(),
-    },
+    email, accessToken,
+    refreshToken: typeof j.refresh_token === 'string' ? j.refresh_token : undefined,
+    expiresAt: new Date(now + expiresIn * 1000).toISOString(),
+    name: userInfo.name || email.split('@')[0],
+    idToken: typeof j.id_token === 'string' ? j.id_token : undefined,
+    verifiedAtHash: computeTokenFingerprint(accessToken), verifiedAt: now,
+    importMeta: { source: 'oauth', importedAt: new Date(now).toISOString() },
   };
 }
 
 async function findAvailablePort(): Promise<number> {
   for (let i = 0; i < CALLBACK_PORT_RANGE; i++) {
     const port = CALLBACK_PORT_START + i;
-    const available = await new Promise<boolean>((resolve) => {
-      const server = http.createServer();
-      server.once('error', () => resolve(false));
-      server.once('listening', () => {
-        server.close();
-        resolve(true);
-      });
-      server.listen(port, '127.0.0.1');
+    const ok = await new Promise<boolean>((resolve) => {
+      const s = http.createServer();
+      s.once('error', () => resolve(false));
+      s.once('listening', () => { s.close(() => resolve(true)); });
+      s.listen(port, '127.0.0.1');
     });
-    if (available) return port;
+    if (ok) return port;
   }
+  // Windows Hyper-V / WSL2 / WinNAT 可能整段保留 11410-11609 端口（EACCES），回退至系统分配的临时回环端口
+  const ephemeral = await new Promise<number>((resolve) => {
+    const s = http.createServer();
+    s.once('error', () => resolve(0));
+    s.once('listening', () => {
+      const addr = s.address();
+      const picked = addr && typeof addr === 'object' ? addr.port : 0;
+      s.close(() => resolve(picked));
+    });
+    s.listen(0, '127.0.0.1');
+  });
+  if (ephemeral > 0) return ephemeral;
   throw new Error(t('oauthNoPort'));
 }
 
-/** 创建可控制的 OAuth 会话：同时监听本地 loopback 回调并支持手动粘贴回调 URL 提交 */
 export async function createOAuthSession(options: OAuthSessionOptions = {}): Promise<OAuthSession> {
   const port = await findAvailablePort();
   const redirectUri = `http://127.0.0.1:${port}/callback`;
-  const state = randomState();
+  const state = crypto.randomBytes(24).toString('hex');
   const authUrl = `${OAUTH_AUTH_URL}?` + new URLSearchParams({
-    client_id: OAUTH_CLIENT_ID,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: OAUTH_SCOPES.join(' '),
-    state,
-    access_type: 'offline',
-    prompt: 'consent',
+    client_id: OAUTH_CLIENT_ID, redirect_uri: redirectUri, response_type: 'code',
+    scope: OAUTH_SCOPES.join(' '), state, access_type: 'offline', prompt: 'consent',
   }).toString();
-  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
-    ? options.timeoutMs
-    : OAUTH_TIMEOUT_MS;
+  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : OAUTH_TIMEOUT_MS;
 
-  let server: http.Server | null = null;
-  let timer: NodeJS.Timeout | null = null;
-  let settled = false;
-  let inFlightExchange: Promise<StoredAccount> | null = null;
-  let resolvePromise!: (acc: StoredAccount) => void;
-  let rejectPromise!: (err: unknown) => void;
-
-  const promise = new Promise<StoredAccount>((resolve, reject) => {
-    resolvePromise = resolve;
-    rejectPromise = reject;
-  });
+  let server: http.Server | null = null, timer: NodeJS.Timeout | null = null, settled = false;
+  let inFlightExchange: { code: string; task: Promise<StoredAccount> } | null = null;
+  let resolvePromise!: (acc: StoredAccount) => void, rejectPromise!: (err: unknown) => void;
+  const promise = new Promise<StoredAccount>((res, rej) => { resolvePromise = res; rejectPromise = rej; });
 
   const cleanup = () => {
-    if (timer) clearTimeout(timer);
-    timer = null;
+    if (timer) { clearTimeout(timer); timer = null; }
     try {
       server?.close();
       (server as (http.Server & { closeAllConnections?: () => void }) | null)?.closeAllConnections?.();
-    } catch (err) {
-      logWarn('oauth.server.close', err instanceof Error ? err.message : String(err));
-    }
+    } catch (err) { logWarn('oauth.server.close', err instanceof Error ? err.message : String(err)); }
     server = null;
   };
-
-  const finishOk = (acc: StoredAccount) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    resolvePromise(acc);
-  };
-
-  const finishErr = (err: unknown) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    rejectPromise(err);
-  };
-
-  const runExchange = async (code: string): Promise<StoredAccount> => {
-    if (inFlightExchange) return inFlightExchange;
+  const finishOk = (acc: StoredAccount) => { if (!settled) { settled = true; cleanup(); resolvePromise(acc); } };
+  const finishErr = (err: unknown) => { if (!settled) { settled = true; cleanup(); rejectPromise(err); } };
+  const runExchange = async (code: string) => {
+    if (inFlightExchange && inFlightExchange.code === code) return inFlightExchange.task;
     const task = exchangeCodeForAccount(code, redirectUri);
-    inFlightExchange = task;
-    try {
-      return await task;
-    } finally {
-      if (inFlightExchange === task) inFlightExchange = null;
-    }
+    const cur = { code, task };
+    inFlightExchange = cur;
+    try { return await task; } finally { if (inFlightExchange === cur) inFlightExchange = null; }
   };
 
   await new Promise<void>((resolveListen, rejectListen) => {
+    const htmlHead = { 'Content-Type': 'text/html; charset=utf-8' };
     server = http.createServer(async (req, res) => {
-      const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-      if (url.pathname !== '/callback') {
-        res.writeHead(404);
-        res.end('Not Found');
-        return;
-      }
-
-      const gotState = url.searchParams.get('state') || '';
-      const code = url.searchParams.get('code') || '';
-      const error = url.searchParams.get('error') || '';
-
-      // 杂波请求或错误 state：只回 400 并继续监听，不中止正在等待真实回调的会话
-      if (gotState !== state) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(failHtml(t('oauthStateMismatch')));
-        return;
-      }
-
-      if (error) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(failHtml(error));
-        finishErr(new Error(t('errOauthError', error)));
-        return;
-      }
-
-      if (!code) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(failHtml(t('errOauthNoCode')));
-        finishErr(new Error(t('errOauthCallbackNoCode')));
-        return;
-      }
-
       try {
+        const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+        if (url.pathname !== '/callback') { res.writeHead(404); res.end('Not Found'); return; }
+        const gotState = url.searchParams.get('state') || '', code = url.searchParams.get('code') || '', error = url.searchParams.get('error') || '';
+        if (gotState !== state) { res.writeHead(400, htmlHead); res.end(failHtml(t('oauthStateMismatch'))); return; }
+        if (error) { res.writeHead(400, htmlHead); res.end(failHtml(error)); finishErr(new Error(t('errOauthError', error))); return; }
+        if (!code) { res.writeHead(400, htmlHead); res.end(failHtml(t('errOauthNoCode'))); finishErr(new Error(t('errOauthCallbackNoCode'))); return; }
         const account = await runExchange(code);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(successHtml());
+        if (settled) { res.writeHead(410, htmlHead); res.end(failHtml(t('oauthSessionMissing'))); return; }
+        res.writeHead(200, htmlHead);
+        res.end(statusPage(t('oauthSuccessTitle'), t('oauthSuccessDesc'), '#4ade80'));
         finishOk(account);
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(failHtml(err instanceof Error ? err.message : String(err)));
+        if (!res.headersSent) { res.writeHead(500, htmlHead); res.end(failHtml(err instanceof Error ? err.message : String(err))); }
         finishErr(err);
       }
     });
-
-    const onStartupError = (err: Error) => {
-      cleanup();
-      rejectListen(err);
-    };
+    const onStartupError = (err: Error) => { cleanup(); rejectListen(err); };
     server.once('error', onStartupError);
     server.listen(port, '127.0.0.1', () => {
       server?.off('error', onStartupError);
-      server?.on('error', (err) => finishErr(err));
-      timer = setTimeout(() => {
-        finishErr(new Error(t('oauthTimeout')));
-      }, timeoutMs);
+      server?.on('error', finishErr);
+      timer = setTimeout(() => finishErr(new Error(t('oauthTimeout'))), timeoutMs);
       resolveListen();
     });
   });
 
   const session: OAuthSession = {
-    port,
-    redirectUri,
-    state,
-    authUrl,
-    promise,
-    async openInBrowser(): Promise<void> {
-      await vscode.env.openExternal(vscode.Uri.parse(authUrl));
-    },
+    port, redirectUri, state, authUrl, promise,
+    openInBrowser: async () => { await vscode.env.openExternal(vscode.Uri.parse(authUrl)); },
     async submitCallbackUrl(rawInput: string): Promise<StoredAccount> {
-      if (settled) {
-        throw new Error(t('oauthSessionMissing'));
-      }
+      if (settled) throw new Error(t('oauthSessionMissing'));
       const parsed = parseOAuthCallbackInput(rawInput);
       if (!parsed.ok) {
         if (parsed.reason === 'empty') throw new Error(t('oauthCallbackEmpty'));
@@ -353,44 +199,44 @@ export async function createOAuthSession(options: OAuthSessionOptions = {}): Pro
         if (parsed.reason === 'missing_code') throw new Error(t('errOauthCallbackNoCode'));
         throw new Error(t('oauthCallbackInvalid'));
       }
-      if (parsed.state && parsed.state !== state) {
-        throw new Error(t('oauthStateMismatch'));
-      }
+      if (!parsed.state || parsed.state !== state) throw new Error(t('oauthStateMismatch'));
       const account = await runExchange(parsed.code!);
+      if (settled) throw new Error(t('oauthSessionMissing'));
       finishOk(account);
       return account;
     },
-    cancel(): void {
-      finishErr(new OAuthCancelledError());
-    },
+    cancel: () => finishErr(new OAuthCancelledError()),
   };
-
   if (options.openBrowser !== false) {
-    await session.openInBrowser();
+    try { await session.openInBrowser(); }
+    catch (err) { session.cancel(); throw err; }
   }
-
   return session;
 }
 
-// ── 单实例会话管理（防止新开会话遗留旧端口监听） ──
 let activeSession: OAuthSession | null = null;
+let sessionGen = 0;
+export const getActiveOAuthSession = (): OAuthSession | null => activeSession;
 
-export function getActiveOAuthSession(): OAuthSession | null {
-  return activeSession;
+export function cancelActiveOAuthSession(): void {
+  sessionGen++;
+  const prev = activeSession;
+  activeSession = null;
+  prev?.cancel();
 }
 
 export async function startManagedOAuthSession(options: OAuthSessionOptions = {}): Promise<OAuthSession> {
-  if (activeSession) {
-    const prev = activeSession;
-    activeSession = null;
-    prev.cancel();
-  }
+  cancelActiveOAuthSession();
+  const myGen = sessionGen;
   const session = await createOAuthSession(options);
+  if (myGen !== sessionGen) {
+    session.cancel();
+    session.promise.catch(() => {});
+    throw new OAuthCancelledError();
+  }
   activeSession = session;
-  session.promise.then(
-    () => { if (activeSession === session) activeSession = null; },
-    () => { if (activeSession === session) activeSession = null; },
-  );
+  const clear = () => { if (activeSession === session) activeSession = null; };
+  session.promise.then(clear, clear);
   return session;
 }
 
@@ -407,60 +253,39 @@ export async function openActiveOAuthBrowser(): Promise<boolean> {
 }
 
 export async function submitActiveOAuthCallback(rawInput: string): Promise<StoredAccount> {
-  if (!activeSession) {
-    throw new Error(t('oauthSessionMissing'));
-  }
+  if (!activeSession) throw new Error(t('oauthSessionMissing'));
   return activeSession.submitCallbackUrl(rawInput);
 }
 
-export function cancelActiveOAuthSession(): void {
-  if (!activeSession) return;
-  const prev = activeSession;
-  activeSession = null;
-  prev.cancel();
-}
-
 export async function runOAuthUiFlow(opts: {
-  openBrowser: boolean;
-  copyUrl: boolean;
+  openBrowser: boolean; copyUrl: boolean;
   post: (msg: Record<string, unknown>) => void;
   notify: (status: 'success' | 'error', msg: string) => void;
   onAccount: (account: StoredAccount) => Promise<void>;
 }): Promise<void> {
   let session: OAuthSession;
+  let myGen = 0;
   try {
     session = await startManagedOAuthSession({ openBrowser: opts.openBrowser });
-  } catch (err) {
-    opts.notify('error', t('loginFailed', err instanceof Error ? err.message : String(err)));
-    opts.post({ type: 'oauthSession', active: false });
-    return;
-  }
-  if (opts.copyUrl) {
-    await vscode.env.clipboard.writeText(session.authUrl);
-    opts.notify('success', t('oauthUrlCopiedToast'));
-  }
-  opts.post({
-    type: 'oauthSession',
-    active: true,
-    authUrl: session.authUrl,
-    copied: opts.copyUrl,
-    mode: opts.openBrowser ? 'browser' : 'link',
-  });
-  try {
-    const account = await session.promise;
-    await opts.onAccount(account);
+    myGen = sessionGen;
   } catch (err) {
     if (!isOAuthCancelledError(err)) {
       opts.notify('error', t('loginFailed', err instanceof Error ? err.message : String(err)));
+      if (!getActiveOAuthSession()) opts.post({ type: 'oauthSession', active: false });
     }
-  } finally {
-    if (!getActiveOAuthSession() || getActiveOAuthSession() === session) {
-      opts.post({ type: 'oauthSession', active: false });
-    }
+    return;
   }
+  let copied = false;
+  if (opts.copyUrl) {
+    try { await vscode.env.clipboard.writeText(session.authUrl); copied = true; opts.notify('success', t('oauthUrlCopiedToast')); }
+    catch (e) { logWarn('oauth.clipboard.fail', e instanceof Error ? e.message : String(e)); }
+  }
+  opts.post({ type: 'oauthSession', active: true, authUrl: session.authUrl, copied, mode: opts.openBrowser ? 'browser' : 'link' });
+  try { await opts.onAccount(await session.promise); }
+  catch (err) { if (!isOAuthCancelledError(err)) opts.notify('error', t('loginFailed', err instanceof Error ? err.message : String(err))); }
+  finally { if (myGen === sessionGen && (!getActiveOAuthSession() || getActiveOAuthSession() === session)) opts.post({ type: 'oauthSession', active: false }); }
 }
 
 export async function startOAuth(): Promise<StoredAccount> {
-  const session = await createOAuthSession({ openBrowser: true });
-  return session.promise;
+  return (await createOAuthSession({ openBrowser: true })).promise;
 }

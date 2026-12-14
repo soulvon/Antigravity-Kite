@@ -1,24 +1,8 @@
 /**
- * 语言自适应：默认跟随 IDE 语言（vscode.env.language），可在设置中手动指定。
- * 覆盖范围：宿主侧全部用户可见文案（通知/弹窗/状态栏/更新/导入导出），
- * 以及 Webview（侧栏面板、统计面板）界面文案——Webview 通过 localeBundle(prefix) 注入。
- * 约定：ui.* 前缀 = 侧栏面板；lp.* 前缀 = 统计面板；其余为宿主侧 t() 直取。
- *
- * 注意：vscode 必须惰性获取。本模块可能被 IDE 之外的独立 Node 进程加载
- * （无 vscode API），顶层 import 会直接崩溃。
+ * 语言自适应与全量双语文案表（ui.* 侧栏 / lp.* 统计面板 / 宿主侧直取）
  */
-
-/** 惰性获取 vscode API；IDE 之外的独立进程返回 undefined */
-function vsc(): typeof import('vscode') | undefined {
-  try {
-    return require('vscode');
-  } catch {
-    return undefined;
-  }
-}
-
+function vsc(): typeof import('vscode') | undefined { try { return require('vscode'); } catch { return undefined; } }
 export type Lang = 'zh' | 'en';
-
 export function getLang(): Lang {
   const v = vsc();
   if (v) {
@@ -27,87 +11,39 @@ export function getLang(): Lang {
     if (cfg === 'en') return 'en';
     return (v.env.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
   }
-  // IDE 之外的独立进程（无 vscode API）：跟随环境变量，缺省中文
-  const env = (process.env.LANG || process.env.LC_ALL || '').toLowerCase();
-  return env.startsWith('zh') ? 'zh' : 'en';
+  return (process.env.LANG || process.env.LC_ALL || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
-
-/** [zh, en] */
 const S: Record<string, [string, string]> = {
-  // ── CDP 门控 ──
   gateModalHeading: ['自动确认安全声明', 'Auto-accept security notice'],
-  gateModalTitle: [
-    '开启后我会把调试端口写进桌面 / 开始菜单 / 任务栏快捷方式，并自动帮你重启一次 IDE（约 10 秒，窗口会先关闭再自己打开）。之后切换账号不再弹安全声明，由插件直接替你确认。',
-    'This writes the debug port into your Desktop / Start Menu / Taskbar shortcuts and restarts the IDE for you once (about 10 seconds; the window closes and reopens by itself). After that the security notice is confirmed automatically.',
-  ],
+  gateModalTitle: ['开启后我会把调试端口写进桌面 / 开始菜单 / 任务栏快捷方式，并自动帮你重启一次 IDE（约 10 秒，窗口会先关闭再自己打开）。之后切换账号不再弹安全声明，由插件直接替你确认。', 'This writes the debug port into your Desktop / Start Menu / Taskbar shortcuts and restarts the IDE for you once (about 10 seconds; the window closes and reopens by itself). After that the security notice is confirmed automatically.'],
   gateEnable: ['现在开启并重启', 'Enable and restart now'],
   gateLater: ['以后再说', 'Not now'],
-  gateRelaunching: [
-    '正在以调试端口重启 IDE，之后切号不再弹窗…',
-    'Restarting the IDE with the debug port; switching will no longer show the notice…',
-  ],
+  gateRelaunching: ['正在以调试端口重启 IDE，之后切号不再弹窗…', 'Restarting the IDE with the debug port; switching will no longer show the notice…'],
   gateNoExe: ['未定位到 IDE 可执行文件', 'Could not locate the IDE executable'],
   gateNoPid: ['未定位到 IDE 主进程 PID', 'Could not locate the IDE main process PID'],
   gateEnableFailed: ['开启失败：', 'Failed to enable: '],
-  gateDeclineInfo: [
-    '已跳过：这次切换会弹一次安全声明，手动点一下即可。想自动确认，随时到设置 → 切号与调试 → 点「开启并重启」重试。',
-    'Skipped: the security notice will appear once for this switch — click it manually. To auto-confirm later, open Settings → Switch & debug → "Enable and restart".',
-  ],
-  gateManualToast: [
-    '切换账号将弹一次安全声明（需手动点击）。可在设置「自动确认安全声明」中开启自动确认。',
-    'A security notice will appear on each switch (click manually). Enable "Auto-confirm security notice" in settings for automatic confirmation.',
-  ],
-
-  // ── 切号 toast ──
+  gateDeclineInfo: ['已跳过：这次切换会弹一次安全声明，手动点一下即可。想自动确认，随时到设置 → 切号与调试 → 点「开启并重启」重试。', 'Skipped: the security notice will appear once for this switch — click it manually. To auto-confirm later, open Settings → Switch & debug → "Enable and restart".'],
+  gateManualToast: ['切换账号将弹一次安全声明（需手动点击）。可在设置「自动确认安全声明」中开启自动确认。', 'A security notice will appear on each switch (click manually). Enable "Auto-confirm security notice" in settings for automatic confirmation.'],
   switchCredFail: ['凭据写入失败：{0}', 'Failed to write credential: {0}'],
+  switchDbFail: ['IDE 状态库写入失败：{0}', 'Failed to write IDE state DB: {0}'],
+  switchSessionFail: ['无感会话热切失败：{0}', 'Seamless session switch failed: {0}'],
   switchAgyPtrFail: ['agy 指针写入失败：{0}', 'Failed to write agy pointer: {0}'],
   switchGeminiFail: ['gemini 文件同步失败：{0}', 'Failed to sync gemini files: {0}'],
-  switchMenuAlignLater: [
-    '账号菜单显示待下次重启对齐（不影响使用）',
-    'The account menu display will align after the next restart (does not affect usage)',
-  ],
-  switchDone: [
-    '秒切完成：agent/额度已切至 {0}',
-    'Quick switch done: agent/quota switched to {0}',
-  ],
+  switchInFlight: ['已有切号正在执行，请稍候', 'A switch is already in progress; please wait'],
+  switchAccountNotFound: ['账号不存在：{0}', 'Account not found: {0}'],
+  switchHandlerUnavailable: ['切号处理器未就绪', 'Switch handler is not ready'],
+  switchMenuAlignLater: ['账号菜单显示待下次重启对齐（不影响使用）', 'The account menu display will align after the next restart (does not affect usage)'],
+  switchDone: ['秒切完成：agent/额度已切至 {0}', 'Quick switch done: agent/quota switched to {0}'],
   switchCancelled: ['切号已取消：{0}', 'Switch cancelled: {0}'],
-  agyReloadNoEngine: [
-    '本次切号时 agy 引擎未运行，模型列表将在下次打开 agent 面板后刷新',
-    'The agy engine was not running during this switch; the model list will refresh the next time the agent panel opens',
-  ],
-  agyReloadEnumFail: [
-    '进程检测或终止失败，agy 引擎可能未重载：{0}',
-    'Process detection or termination failed; the agy engine may not have reloaded: {0}',
-  ],
-  agyReloadRemoteNote: [
-    '已切至 {0}（远程工作区已跳过本地 agy 重载；远端助手认证由远端主机独立维护，如状态未同步请在远端重载窗口或确认远端登录）',
-    'Switched to {0} (local agy reload skipped in remote workspace; remote agent auth is managed independently on the remote host — reload the window or check remote login if out of sync)',
-  ],
-  remoteSyncStartupDone: [
-    '已将本地当前登录态（{0}）自动同步至远端服务器',
-    'Synced active local sign-in ({0}) to remote host automatically',
-  ],
-  remoteSyncDone: [
-    '已切至 {0} 并同步登录态至远端服务器，正在刷新远端面板…',
-    'Switched to {0} and synced sign-in to remote host; refreshing remote panel…',
-  ],
-  remoteSyncAligned: [
-    '已切至 {0}（远端登录态已对齐）',
-    'Switched to {0} (remote auth already aligned)',
-  ],
-  remoteSyncFail: [
-    '本地已切号，但同步远端登录态失败：{0}',
-    'Switched locally, but failed to sync sign-in to remote host: {0}',
-  ],
-  remoteSyncNoAuthority: [
-    '无法识别当前 Remote SSH 窗口的主机标识',
-    'Unable to resolve Remote SSH host authority for the current window',
-  ],
-
-  // ── 设置 ──
+  agyReloadNoEngine: ['本次切号时 agy 引擎未运行，模型列表将在下次打开 agent 面板后刷新', 'The agy engine was not running during this switch; the model list will refresh the next time the agent panel opens'],
+  agyReloadEnumFail: ['进程检测或终止失败，agy 引擎可能未重载：{0}', 'Process detection or termination failed; the agy engine may not have reloaded: {0}'],
+  agyReloadRemoteNote: ['已切至 {0}（远程工作区已跳过本地 agy 重载；远端助手认证由远端主机独立维护，如状态未同步请在远端重载窗口或确认远端登录）', 'Switched to {0} (local agy reload skipped in remote workspace; remote agent auth is managed independently on the remote host — reload the window or check remote login if out of sync)'],
+  remoteSyncStartupDone: ['已将本地当前登录态（{0}）自动同步至远端服务器', 'Synced active local sign-in ({0}) to remote host automatically'],
+  remoteSyncDone: ['已切至 {0} 并同步登录态至远端服务器，正在刷新远端面板…', 'Switched to {0} and synced sign-in to remote host; refreshing remote panel…'],
+  remoteSyncAligned: ['已切至 {0}（远端登录态已对齐）', 'Switched to {0} (remote auth already aligned)'],
+  remoteSyncFail: ['本地已切号，但同步远端登录态失败：{0}', 'Switched locally, but failed to sync sign-in to remote host: {0}'],
+  remoteSyncNoAuthority: ['无法识别当前 Remote SSH 窗口的主机标识', 'Unable to resolve Remote SSH host authority for the current window'],
   settingsSaved: ['设置已保存', 'Settings saved'],
-
-  // ── 导出 ──
   noAccountsToExport: ['没有可导出的账号', 'No accounts to export'],
   exportModeFull: ['完整导出（含授权 Token）', 'Full export (includes auth tokens)'],
   exportModeMasked: ['脱敏导出（仅邮箱与标签）', 'Masked export (emails and tags only)'],
@@ -115,8 +51,6 @@ const S: Record<string, [string, string]> = {
   exportDialogTitle: ['导出 Antigravity Kite 账号', 'Export Antigravity Kite accounts'],
   exported: ['已导出 {0} 个账号到 {1}', 'Exported {0} accounts to {1}'],
   exportFailed: ['导出失败: {0}', 'Export failed: {0}'],
-
-  // ── 服务层状态/错误文案（会显示在 toast、卡片错误态、OAuth 回调页） ──
   errSqliteUnavailable: ['node:sqlite 不可用（扩展宿主 Node 版本过低）', 'node:sqlite unavailable (extension host Node is too old)'],
   errStateDbNotFound: ['未找到 IDE 状态库 state.vscdb', 'IDE state database state.vscdb not found'],
   errStateDbNoOauth: ['目标库缺少 oauthToken 条目，跳过写入', 'Target DB has no oauthToken entry; write skipped'],
@@ -127,35 +61,23 @@ const S: Record<string, [string, string]> = {
   errOauthError: ['OAuth 错误: {0}', 'OAuth error: {0}'],
   errNoRefreshToken: ['缺少 refreshToken', 'Missing refreshToken'],
   errTokenRefreshFailed: ['刷新 accessToken 失败：{0}', 'Failed to refresh accessToken: {0}'],
-  errTokenRefreshCancelled: [
-    '刷新 accessToken 失败（网络或代理不可用）：已取消切号，避免写入权限不足的 token 导致 agent 后端崩溃',
-    'Failed to refresh accessToken (network or proxy unavailable): switch cancelled to avoid writing an under-scoped token that crashes the agent backend',
-  ],
-  errTokenExpiryInvalid: [
-    '目标账号缺少有效 expiresAt，无法确认 token 有效期，请重新授权该账号',
-    'Target account has no valid expiresAt; re-authorize it to confirm token validity',
-  ],
-  errSwitchReadback: [
-    '无感切号写入后读回校验不一致，宿主未应用目标账号 accessToken',
-    'Readback mismatch after seamless switch; host did not apply the target account accessToken',
-  ],
+  errTokenRefreshInvalidGrant: ['refreshToken 已失效或被吊销（{0}），请重新登录或重新导入该账号；已取消切号', 'refreshToken expired or revoked ({0}); sign in or re-import this account; switch cancelled'],
+  errTokenRefreshAuthRejected: ['Google 拒绝刷新令牌（{0}）：已取消切号，避免写入异常凭据', 'Google rejected token refresh ({0}): switch cancelled to avoid writing invalid credentials'],
+  errTokenRefreshNetworkDetail: ['刷新 accessToken 失败（网络或代理异常，已尝试 {0} 次：{1}）：已取消切号，避免写入权限不足的 token 导致 agent 后端崩溃', 'Failed to refresh accessToken after {0} attempts (network or proxy error: {1}): switch cancelled to avoid writing an under-scoped token that crashes the agent backend'],
+  errSwitchReadback: ['无感切号写入后读回校验不一致，宿主未应用目标账号 accessToken', 'Readback mismatch after seamless switch; host did not apply the target account accessToken'],
   switchSuccessMsg: ['无感切号成功', 'Seamless switch succeeded'],
   errNoPushUpdate: ['宿主未暴露 antigravityUnifiedStateSync.pushUpdate', 'Host does not expose antigravityUnifiedStateSync.pushUpdate'],
   errCredLength: ['nonce 或 ciphertext 长度非法', 'Invalid nonce or ciphertext length'],
   errCreditsFetch: ['AI 积分拉取失败: ', 'Failed to fetch AI credits: '],
-  errQuotaSummaryFallback: [
-    '周限摘要获取失败（当前为模型级推断，可能缺 Weekly）: ',
-    'Quota summary unavailable (falling back to model-level inference; weekly window may be missing): ',
-  ],
-
-  // ── 配额刷新 ──
+  errQuotaSummaryFallback: ['周限摘要获取失败（当前为模型级推断，可能缺 Weekly）: ', 'Quota summary unavailable (falling back to model-level inference; weekly window may be missing): '],
   refreshingQuota: ['正在刷新配额...', 'Refreshing quotas...'],
   refreshedQuota: ['已刷新 {0} 个账号配额', 'Refreshed quotas for {0} accounts'],
   refreshAllFailed: ['全部失败({0}个): {1}', 'All failed ({0}): {1}'],
   refreshPartial: ['成功{0}个，失败{1}个', '{0} succeeded, {1} failed'],
+  refreshOneFailed: ['刷新 {0} 配额失败：{1}', 'Failed to refresh quota for {0}: {1}'],
+  refreshTierChanged: ['{0} 订阅档位已更新：{1} → {2}', '{0} plan tier updated: {1} → {2}'],
+  refreshOnePartial: ['{0} 配额已更新（部分受限）：{1}', 'Quota updated for {0} (partial): {1}'],
   refreshInProgress: ['已有刷新正在进行，稍后会自动更新', 'A refresh is already running; data will update shortly'],
-
-  // ── 账号添加/导入/批量 ──
   accountAdded: ['已添加账号: {0}', 'Account added: {0}'],
   loginFailed: ['登录失败: {0}', 'Sign-in failed: {0}'],
   detectFailed: ['检测失败: {0}', 'Detection failed: {0}'],
@@ -166,25 +88,24 @@ const S: Record<string, [string, string]> = {
   accountsDeleted: ['已删除 {0} 个账号', 'Deleted {0} accounts'],
   accountsEnabled: ['已启用 {0} 个账号', 'Enabled {0} accounts'],
   accountsDisabled: ['已禁用 {0} 个账号', 'Disabled {0} accounts'],
-
-  // ── 更新检查 ──
   checkUpdateFailed: ['检查更新失败: {0}', 'Update check failed: {0}'],
-
-  // ── 导入服务 ──
   impSourceLocalFile: ['本地文件', 'Local file'],
-  impPickJsonTitle: ['选择账号 JSON 文件', 'Select account JSON file'],
+  impSourceSmartText: ['文本导入', 'Text import'],
+  impFileFilterAccounts: ['账号文件 (JSON / TXT / CSV)', 'Account files (JSON / TXT / CSV)'],
+  impFileFilterAll: ['所有文件', 'All files'],
+  impPickFileTitle: ['选择账号文件（JSON / TXT / CSV）', 'Select account file (JSON / TXT / CSV)'],
   impNoFileSelected: ['未选择文件', 'No file selected'],
   impBadJson: ['JSON 格式错误', 'Invalid JSON format'],
-  impUnsupportedFormat: ['不支持的 JSON 格式', 'Unsupported JSON format'],
+  impTextEmpty: ['请先粘贴账号内容或选择文件', 'Paste account text or pick a file first'],
+  impOnlyMissingEmail: ['识别到 {0} 条 Token 但缺少邮箱（纯离线导入要求每条同时包含邮箱与 Token）', 'Found {0} tokens without email (offline import requires both email and token)'],
+  impOnlyMissingToken: ['识别到 {0} 个邮箱但缺少有效 Token（请确认不是脱敏导出文件）', 'Found {0} emails without a valid token (check if this is a masked export)'],
+  impNoRecognizedAccounts: ['未识别到有效账号，请确认内容包含邮箱与 1// Token 或合法 JSON', 'No valid accounts recognized. Ensure the input contains email + 1// token or valid JSON'],
   impCockpitDirMissing: ['Cockpit Tools 数据目录不存在', 'Cockpit Tools data directory not found'],
   impManagerDirMissing: ['Antigravity Manager 数据目录不存在', 'Antigravity Manager data directory not found'],
   impCockpitNoAccounts: ['Cockpit Tools 中没有找到账号{0}', 'No accounts found in Cockpit Tools{0}'],
   impManagerNoAccounts: ['Antigravity Manager 中没有找到账号{0}', 'No accounts found in Antigravity Manager{0}'],
   impDirMissing: ['accounts 目录不存在: {0}', 'accounts directory not found: {0}'],
-  impSecureKeyMissing: [
-    '加密密钥缺失或非法（secure-account-storage.key），加密账号文件将无法导入',
-    'Encryption key missing or invalid (secure-account-storage.key); encrypted account files cannot be imported',
-  ],
+  impSecureKeyMissing: ['加密密钥缺失或非法（secure-account-storage.key），加密账号文件将无法导入', 'Encryption key missing or invalid (secure-account-storage.key); encrypted account files cannot be imported'],
   impIndexParseFailed: ['账号索引 accounts.json 解析失败', 'Failed to parse the account index (accounts.json)'],
   impDirScanFailed: ['accounts 目录扫描失败', 'Failed to scan the accounts directory'],
   impFileMissing: ['账号文件缺失: {0}', 'Account file missing: {0}'],
@@ -193,19 +114,12 @@ const S: Record<string, [string, string]> = {
   impReadFailed: ['{0} 读取失败: {1}', 'Failed to read {0}: {1}'],
   impDescCockpit: ['从 Cockpit Tools 导入账号', 'Import accounts from Cockpit Tools'],
   impDescManager: ['从 Antigravity Manager 导入账号', 'Import accounts from Antigravity Manager'],
-  impNameLocalFile: ['从本地文件导入', 'Import from local file'],
-  impDescLocalFile: ['选择 JSON 文件导入账号（支持多种格式）', 'Import accounts from a JSON file (multiple formats supported)'],
-
-  // ── 本地账号读取 ──
+  impNameLocalFile: ['文本 / 文件智能导入', 'Smart Import (File / Text)'],
+  impDescLocalFile: ['选择 JSON / TXT / CSV 文件或粘贴文本，自动正则识别去重', 'Import accounts from JSON / TXT / CSV files or pasted text'],
   lrNoToken: ['未找到 token', 'Token not found'],
   lrNoSentinel: ['未找到 oauthTokenInfoSentinelKey', 'oauthTokenInfoSentinelKey not found'],
   lrNoLocalLogin: ['未找到本地登录信息', 'No local sign-in info found'],
-  lrCannotGetEmail: [
-    '无法获取用户邮箱（未登录或数据损坏）',
-    'Could not get the user email (not signed in or data corrupted)',
-  ],
-
-  // ── OAuth ──
+  lrCannotGetEmail: ['无法获取用户邮箱（未登录或数据损坏）', 'Could not get the user email (not signed in or data corrupted)'],
   oauthNoPort: ['无法找到可用端口', 'No available port'],
   oauthUserInfoFailed: ['获取用户信息失败: HTTP {0}', 'Failed to get user info: HTTP {0}'],
   oauthNoEmail: ['用户信息缺少 email', 'User info has no email'],
@@ -214,50 +128,25 @@ const S: Record<string, [string, string]> = {
   oauthStateMismatch: ['state 校验失败', 'State verification failed'],
   oauthCancelled: ['已取消 Google 授权', 'Google sign-in cancelled'],
   oauthCallbackEmpty: ['请先粘贴授权完成后的回调链接', 'Paste the callback URL after authorizing first'],
-  oauthCallbackWrongUrl: [
-    '这是授权链接，请先在浏览器完成同意，再复制跳转后地址栏的 127.0.0.1 回调链接',
-    'That is the sign-in link. Finish signing in first, then paste the 127.0.0.1 callback URL from the address bar',
-  ],
-  oauthCallbackInvalid: [
-    '未识别到有效回调链接或授权码，请复制完整地址栏链接',
-    'No valid callback URL or authorization code found. Copy the full URL from the address bar',
-  ],
-  oauthSessionMissing: [
-    '当前没有进行中的授权会话，请点击「重新生成」',
-    'No active authorization session. Click "Regenerate" to start again',
-  ],
-  oauthUrlCopiedToast: [
-    '授权链接已复制，可直接发到 iPad / 手机或其他浏览器打开',
-    'Authorization link copied. Open it on iPad, phone, or another browser',
-  ],
+  oauthCallbackWrongUrl: ['这是授权链接，请先在浏览器完成同意，再复制跳转后地址栏的 127.0.0.1 回调链接', 'That is the sign-in link. Finish signing in first, then paste the 127.0.0.1 callback URL from the address bar'],
+  oauthCallbackInvalid: ['未识别到有效回调链接或授权码，请复制完整地址栏链接', 'No valid callback URL or authorization code found. Copy the full URL from the address bar'],
+  oauthSessionMissing: ['当前没有进行中的授权会话，请点击「重新生成」', 'No active authorization session. Click "Regenerate" to start again'],
+  oauthUrlCopiedToast: ['授权链接已复制，可直接发到 iPad / 手机或其他浏览器打开', 'Authorization link copied. Open it on iPad, phone, or another browser'],
   oauthSuccessTitle: ['授权成功', 'Authorization Successful'],
   oauthSuccessDesc: ['可以关闭此页面，返回 Antigravity Kite。', 'You can close this page and return to Antigravity Kite.'],
   oauthFailTitle: ['授权失败', 'Authorization Failed'],
-
-  // ── 无感切号 / 状态库 / 加密 / 内部错误（会以通知或日志露出）──
   ssTimeout: ['无感切号超时：{0}', 'Seamless switch timed out: {0}'],
-  ssUnavailable: [
-    '无感换号不可用：宿主未暴露 OAuthPreferences API（unified={0}, legacy={1}）',
-    'Seamless switch unavailable: host did not expose OAuthPreferences API (unified={0}, legacy={1})',
-  ],
+  ssUnavailable: ['无感换号不可用：宿主未暴露 OAuthPreferences API（unified={0}, legacy={1}）', 'Seamless switch unavailable: host did not expose OAuthPreferences API (unified={0}, legacy={1})'],
   ssPushFailed: ['身份推送失败：{0}', 'Failed to push identity update: {0}'],
   ssReadbackFailed: ['身份推送后读回失败：{0}', 'Failed to read back identity after push: {0}'],
   ssReadbackMismatch: ['身份推送读回不一致：期望 {0}，实际 {1}', 'Identity readback mismatch: expected {0}, got {1}'],
   remoteHomeNotFound: ['无法解析并验证远端用户主目录', 'Unable to resolve and verify remote user home directory'],
-  isdVerifyFailed: [
-    '身份写入读回校验不一致（IDE 可能占库或写入被覆盖）',
-    'Identity write verification failed (the IDE may be holding the db or the write was overwritten)',
-  ],
+  isdVerifyFailed: ['身份写入读回校验不一致（IDE 可能占库或写入被覆盖）', 'Identity write verification failed (the IDE may be holding the db or the write was overwritten)'],
   usNoQuotaBuckets: ['响应中无可用配额 bucket', 'No quota buckets in the response'],
   usNoQuotaModels: ['响应中无可用配额模型（models 为空）', 'No quota models in the response (models is empty)'],
   secureBadAlgorithm: ['不支持的加密算法: {0}', 'Unsupported encryption algorithm: {0}'],
   secureUnknownKeyId: ['未知密钥标识: {0}', 'Unknown key id: {0}'],
-  credWindowsOnly: [
-    '此功能依赖 Windows 凭据管理器，当前平台暂不支持（macOS Keychain 适配待实证）',
-    'This relies on the Windows Credential Manager; current platform is not supported yet (macOS Keychain support pending verification)',
-  ],
-
-  // ── 状态栏 ──
+  credWindowsOnly: ['此功能依赖 Windows 凭据管理器，当前平台暂不支持（macOS Keychain 适配待实证）', 'This relies on the Windows Credential Manager; current platform is not supported yet (macOS Keychain support pending verification)'],
   sbNotLoggedIn: ['未登录', 'Not signed in'],
   sbPoolEmpty: ['Kite 号池为空，请先在侧栏面板中添加账号。', 'The account pool is empty. Add accounts in the sidebar panel first.'],
   sbDisabled: ['已禁用', 'Disabled'],
@@ -276,7 +165,6 @@ const S: Record<string, [string, string]> = {
   sbCurrent: ['当前', 'Current'],
   sbJumpViewSettings: ['视图设置', 'View settings'],
   sbOpenStatsPanel: ['打开统计页', 'Stats Panel'],
-  // 健康态上栏（异常才亮牌；ok 与未检测不出现）
   sbHealthBanned: ['封禁', 'Banned'],
   sbHealthAuthInvalid: ['登录失效', 'Auth invalid'],
   sbHealthUnknown: ['检测异常', 'Health unknown'],
@@ -287,7 +175,6 @@ const S: Record<string, [string, string]> = {
   sbRefreshFailedTip: ['本次刷新失败，当前数据更新于 {0}：{1}', 'Refresh failed; data last updated at {0}: {1}'],
   sbResetIn: ['{0} 后重置', 'resets in {0}'],
   sbTooltipClick: ['点击切号 / 刷新 / 打开设置', 'Click to switch, refresh or open settings'],
-  // QuickPick 快捷操作区（BuddyRelay 混合菜单模式）
   qpQuickActions: ['快捷操作', 'Quick actions'],
   qpRefreshAll: ['刷新全部额度', 'Refresh all quotas'],
   qpRefreshAllDesc: ['当前号直读本地官方服务，未封禁备用号串行错峰刷新', 'Active account reads local official LS; non-banned standby accounts refresh serially'],
@@ -313,8 +200,6 @@ const S: Record<string, [string, string]> = {
   sbCtxOverallSpeed: ['综合速度（含首字）', 'Overall speed (incl. TTFT)'],
   sbCtxTotalDur: ['总耗时', 'Total'],
   sbCtxClickTip: ['点击打开统计面板', 'Click to open Stats Panel'],
-
-  // ── 更新器 ──
   updUpToDate: ['当前已是最新版本 v{0}', 'Already up to date (v{0})'],
   updNoVsix: ['发布中未找到 .vsix 文件', 'No .vsix asset found in the release'],
   updFound: ['发现新版本 v{0} (当前: v{1})\n{2}', 'New version v{0} found (current: v{1})\n{2}'],
@@ -329,19 +214,14 @@ const S: Record<string, [string, string]> = {
   updDownloadDone: ['下载完成: {0}', 'Downloaded: {0}'],
   updOpenFolder: ['打开文件夹', 'Open folder'],
   updFoundAsk: ['发现新版本 v{0}，是否立即更新？', 'New version v{0} found. Update now?'],
-  updUseCommand: [
-    '发现新版本 v{0}，请在命令面板执行 "检查更新"',
-    'New version v{0} found. Run "Check for Updates" from the Command Palette',
-  ],
+  updUseCommand: ['发现新版本 v{0}，请在命令面板执行 "检查更新"', 'New version v{0} found. Run "Check for Updates" from the Command Palette'],
   updOpenPalette: ['打开命令面板', 'Open Command Palette'],
-  updNotesBody: ['核心更新内容：\n\n{0}', "What's new:\n\n{0}"],
+  updNotesBody: ['核心更新内容：\n\n{0}', 'What\'s new:\n\n{0}'],
   updUpdatedTitle: ['Antigravity Kite 已更新至 v{0}', 'Antigravity Kite updated to v{0}'],
   updFoundTitle: ['发现新版本 v{0}', 'New version v{0} available'],
   updDownloadedTitle: ['安装包已下载', 'Installer downloaded'],
   updKnown: ['知道了', 'Got it'],
   updViewRelease: ['查看 GitHub 发布页', 'View GitHub release'],
-
-  // ── 侧栏面板（ui.*，注入 Webview）──
   'ui.myAccounts': ['我的账号', 'My Accounts'],
   'ui.addAccount': ['添加账号', 'Add Account'],
   'ui.accountsCount': ['{0} 个', '{0}'],
@@ -396,11 +276,8 @@ const S: Record<string, [string, string]> = {
   'ui.oauthCopyLink': ['复制授权链接', 'Copy authorization link'],
   'ui.oauthCopied': ['已复制', 'Copied'],
   'ui.oauthCallbackLabel': ['手动输入回调地址', 'Manual callback URL'],
-  'ui.oauthCallbackPh': [
-    '粘贴完整回调地址，例如：http://127.0.0.1:11451/callback?code=...&state=...',
-    'Paste full callback URL, e.g. http://127.0.0.1:11451/callback?code=...&state=...',
-  ],
-  'ui.oauthSubmitCallback': ['我已授权，继续', "I've authorized, continue"],
+  'ui.oauthCallbackPh': ['粘贴完整回调地址，例如：http://127.0.0.1:11451/callback?code=...&state=...', 'Paste full callback URL, e.g. http://127.0.0.1:11451/callback?code=...&state=...'],
+  'ui.oauthSubmitCallback': ['我已授权，继续', 'I\'ve authorized, continue'],
   'ui.oauthSubmitting': ['验证中…', 'Verifying…'],
   'ui.importLocalTitle': ['从本地数据库导入', 'Import from local database'],
   'ui.importLocalDesc': ['读取本机 Antigravity IDE 客户端登录账号', 'Read accounts signed in to the local Antigravity IDE'],
@@ -408,8 +285,25 @@ const S: Record<string, [string, string]> = {
   'ui.importCockpitDesc': ['同步 Cockpit Tools 中的账号', 'Sync accounts from Cockpit Tools'],
   'ui.importManagerTitle': ['从 Antigravity Manager 导入', 'Import from Antigravity Manager'],
   'ui.importManagerDesc': ['同步 Antigravity Manager 中的账号', 'Sync accounts from Antigravity Manager'],
-  'ui.importJsonTitle': ['从本地文件导入', 'Import from local file'],
-  'ui.importJsonDesc': ['选择 JSON 文件导入账号（支持多种格式）', 'Import accounts from a JSON file (multiple formats supported)'],
+  'ui.importJsonTitle': ['文本 / 文件智能导入', 'Smart Import (File / Text)'],
+  'ui.importJsonDesc': ['选择 JSON / TXT 文件或粘贴文本，自动正则识别去重', 'Pick a JSON/TXT file or paste text to auto-detect & deduplicate'],
+  'ui.smartImportTitle': ['智能导入', 'Smart Import'],
+  'ui.smartImportFileHint': ['支持 JSON / TXT / CSV，或直接粘贴任意分隔文本', 'Supports JSON / TXT / CSV, or paste any delimited text'],
+  'ui.smartImportPickFile': ['选择文件', 'Choose file'],
+  'ui.smartImportPickingFile': ['读取中…', 'Reading…'],
+  'ui.smartImportInputLabel': ['粘贴账号文本或 JSON', 'Paste account text or JSON'],
+  'ui.smartImportInputPh': ['支持 JSON 或按行粘贴，例如：\nuser@example.com---password---2FA---1//03...\nuser@example.com:1//03...', 'Paste JSON or lines, e.g.:\nuser@example.com---password---2FA---1//03...\nuser@example.com:1//03...'],
+  'ui.smartImportIdleTip': ['纯本地解析，自动忽略密码与 2FA，重复邮箱自动合并', 'Offline parsing only; passwords & 2FA are ignored and duplicates merged'],
+  'ui.smartImportPreviewOk': ['已识别 {0} 个账号', 'Detected {0} accounts'],
+  'ui.smartImportPreviewDup': ['去重 {0} 条', '{0} duplicates'],
+  'ui.smartImportPreviewMissingEmail': ['缺邮箱 {0} 条', '{0} missing email'],
+  'ui.smartImportPreviewMissingToken': ['缺 Token {0} 条', '{0} missing token'],
+  'ui.smartImportPreviewUnmatched': ['未匹配 {0} 行', '{0} unmatched'],
+  'ui.smartImportPreviewNone': ['暂未识别到含邮箱与 Token 的有效记录', 'No valid email + token records detected yet'],
+  'ui.smartImportPreviewBadJson': ['JSON 格式有误，请检查括号与逗号', 'Invalid JSON syntax; check brackets and commas'],
+  'ui.smartImportClear': ['清空', 'Clear'],
+  'ui.smartImportSubmit': ['开始导入', 'Import'],
+  'ui.smartImportSubmitting': ['导入中…', 'Importing…'],
   'ui.emptyTitle': ['还没有账号', 'No accounts yet'],
   'ui.emptySub': ['点击上方「添加账号」按钮', 'Click the "Add Account" button above'],
   'ui.noMatchTitle': ['没有匹配的账号', 'No matching accounts'],
@@ -430,10 +324,7 @@ const S: Record<string, [string, string]> = {
   'ui.switchDebug': ['切号与调试', 'Switching & Debug'],
   'ui.autoConfirmRow': ['自动确认安全声明', 'Auto-confirm notice'],
   'ui.cdpPortRow': ['调试端口', 'Debug port'],
-  'ui.cdpPortHint': [
-    '切号时通过该端口与 IDE 通信，9222 会作为兜底自动尝试。',
-    'Port used to talk to the IDE when switching; 9222 is tried as a fallback.',
-  ],
+  'ui.cdpPortHint': ['切号时通过该端口与 IDE 通信，9222 会作为兜底自动尝试。', 'Port used to talk to the IDE when switching; 9222 is tried as a fallback.'],
   'ui.appearance': ['界面', 'Interface'],
   'ui.cardViewRow': ['账号卡片视图', 'Card layout'],
   'ui.cardViewClassic': ['经典展开（默认）', 'Classic expanded (default)'],
@@ -461,10 +352,7 @@ const S: Record<string, [string, string]> = {
   'ui.sbStyleDual': ['状态灯 75% + AI 积分 — 双指标', 'Icon 75% + AI credits — dual gauge'],
   'ui.sbStyleLabeled': ['账号 + 各池配额 + 倒计时 — 标签式', 'Account + per-family quotas + countdowns — labeled'],
   'ui.sbStyleFull': ['账号 + 级别 + 各池配额 + 倒计时 + 积分 — 完整', 'Account + tier + per-family quotas + countdowns + credits — full'],
-  'ui.sbRefreshHint': [
-    '以上改动即时生效，无需点保存。极简样式只显示最低额度，标签式逐项列出各模型。',
-    'Changes apply instantly, no save needed. Compact styles show the lowest quota only; labeled styles list every model.',
-  ],
+  'ui.sbRefreshHint': ['以上改动即时生效，无需点保存。极简样式只显示最低额度，标签式逐项列出各模型。', 'Changes apply instantly, no save needed. Compact styles show the lowest quota only; labeled styles list every model.'],
   'ui.sbLiveTag': ['实时生效', 'Live'],
   'ui.sbContentRow': ['显示内容', 'Show items'],
   'ui.sbTagAccount': ['账号', 'Account'],
@@ -483,17 +371,11 @@ const S: Record<string, [string, string]> = {
   'ui.quotaScopeActive': ['仅当前账号（本地官方服务，推荐）', 'Active account only (Local LS, Recommended)'],
   'ui.quotaScopeManual': ['关闭（仅手动刷新）', 'Off (Manual only)'],
   'ui.quotaPoolRow': ['自动刷新间隔', 'Refresh interval'],
-  'ui.quotaPoolHint': [
-    '后台仅通过本机官方 Language Server 读取当前账号（零外网直连），备用号按重置时间本地推算回血；窗口失焦自动休眠。',
-    'Background sync only reads the active account from the local official Language Server (zero direct cloud requests); standby accounts estimate recovery locally and pause when idle.',
-  ],
+  'ui.quotaPoolHint': ['后台仅通过本机官方 Language Server 读取当前账号（零外网直连），备用号按重置时间本地推算回血；窗口失焦自动休眠。', 'Background sync only reads the active account from the local official Language Server (zero direct cloud requests); standby accounts estimate recovery locally and pause when idle.'],
   'ui.syncGeminiRow': ['切号同步 Gemini 配置', 'Sync Gemini config on switch'],
   'ui.syncRemoteAuthRow': ['同步 Remote SSH 登录态', 'Sync Remote SSH auth state'],
   'ui.heartbeatRow': ['CDP 心跳间隔', 'CDP heartbeat interval'],
-  'ui.heartbeatHint': [
-    '切号后探测 IDE 就绪的心跳节奏。数值越小切号越快、占用越高；200–5000 毫秒。',
-    'Heartbeat pace while waiting for the IDE after switching. Lower is faster but busier; 200–5000 ms.',
-  ],
+  'ui.heartbeatHint': ['切号后探测 IDE 就绪的心跳节奏。数值越小切号越快、占用越高；200–5000 毫秒。', 'Heartbeat pace while waiting for the IDE after switching. Lower is faster but busier; 200–5000 ms.'],
   'ui.localeRow': ['提示语言', 'Language'],
   'ui.localeAuto': ['跟随 IDE', 'Follow IDE'],
   'ui.localeZh': ['中文', '中文'],
@@ -510,37 +392,28 @@ const S: Record<string, [string, string]> = {
   'ui.cdpEnableRestart': ['开启并重启', 'Enable and restart'],
   'ui.cdpConfirmRestart': ['再点一次确认重启', 'Click again to restart'],
   'ui.cdpRestarting': ['正在重启 IDE…', 'Restarting the IDE…'],
-  'ui.cdpEnableHint': [
-    '开启后会修好桌面 / 开始菜单 / 任务栏快捷方式，并自动重启一次 IDE（约 10 秒），之后切号不再弹安全声明。失败可以在这里重新开启。',
-    'This fixes your Desktop / Start Menu / Taskbar shortcuts and restarts the IDE once (about 10 seconds); switching accounts will no longer show the security notice. If it fails, retry here.',
-  ],
+  'ui.cdpEnableHint': ['开启后会修好桌面 / 开始菜单 / 任务栏快捷方式，并自动重启一次 IDE（约 10 秒），之后切号不再弹安全声明。失败可以在这里重新开启。', 'This fixes your Desktop / Start Menu / Taskbar shortcuts and restarts the IDE once (about 10 seconds); switching accounts will no longer show the security notice. If it fails, retry here.'],
   'ui.pickFirst': ['请先选择账号', 'Select accounts first'],
-  'ui.confirmBatchDelete': [
-    '确定删除选中的 {0} 个账号？此操作不可撤销。',
-    'Delete the {0} selected accounts? This cannot be undone.',
-  ],
+  'ui.confirmBatchDelete': ['确定删除选中的 {0} 个账号？此操作不可撤销。', 'Delete the {0} selected accounts? This cannot be undone.'],
   'ui.filteredCount': ['已筛选 {0}', 'Filtered: {0}'],
   'ui.editTagsFor': ['编辑标签 - {0}', 'Edit Tags - {0}'],
   'ui.tagBatchTitle': ['为 {0} 个账号打标签', 'Tag {0} accounts'],
   'ui.importingFrom': ['正在从 {0} 导入...', 'Importing from {0}...'],
   'ui.importDone': ['从 {0} 导入完成', 'Import from {0} complete'],
-  'ui.importAdded': ['新增 {0} 个账号', '{0} new accounts'],
-  'ui.importSkipped': ['跳过 {0} 个已存在', '{0} duplicates skipped'],
+  'ui.importAdded': ['新增 {0} 个账号', '{0} added'],
+  'ui.importUpdated': ['更新 {0} 个账号', '{0} updated'],
+  'ui.importSkipped': ['跳过 {0} 个已存在', '{0} unchanged skipped'],
+  'ui.importDedupInInput': ['输入内去重 {0} 条', '{0} duplicates merged'],
+  'ui.importIgnoredLines': ['忽略 {0} 条无效/缺邮箱', '{0} invalid or missing-email skipped'],
   'ui.importNone': ['{0} 中没有找到账号', 'No accounts found in {0}'],
   'ui.importFailed': ['导入失败', 'Import failed'],
   'ui.inPool': ['账号已在号池中', 'Account already in pool'],
   'ui.detectedLocal': ['检测到本地账号', 'Local account detected'],
-  'ui.overwritePrompt': [
-    '当前账号已存在于号池中，是否覆盖更新授权信息？',
-    'This account is already in the pool. Overwrite its credentials?',
-  ],
+  'ui.overwritePrompt': ['当前账号已存在于号池中，是否覆盖更新授权信息？', 'This account is already in the pool. Overwrite its credentials?'],
   'ui.addPrompt': ['当前账号不在号池中，是否添加到号池？', 'This account is not in the pool yet. Add it?'],
   'ui.overwrite': ['覆盖更新', 'Overwrite'],
   'ui.addToPool': ['添加到号池', 'Add to pool'],
-  'ui.expiredWarning': [
-    '授权已失效，导入后需要重新登录授权',
-    'Authorization has expired; sign in again after importing',
-  ],
+  'ui.expiredWarning': ['授权已失效，导入后需要重新登录授权', 'Authorization has expired; sign in again after importing'],
   'ui.unknown': ['未知', 'Unknown'],
   'ui.resetDone': ['已重置', 'Reset'],
   'ui.resetDays': ['{0}天{1}时后重置', 'Resets in {0}d {1}h'],
@@ -559,8 +432,15 @@ const S: Record<string, [string, string]> = {
   'ui.healthAuthInvalid': ['登录失效', 'Auth expired'],
   'ui.healthUnknown': ['未知', 'Unknown'],
   'ui.healthUnreachable': ['网络异常', 'Network unreachable'],
-  'ui.quotaCached': ['缓存数据 · 更新于 {0}', 'Cached · updated {0}'],
-  'ui.quotaCacheTip': ['本次刷新失败，显示上次成功数据：{0}', 'Refresh failed; showing last successful data: {0}'],
+  'ui.quotaCached': ['缓存数据，更新于 {0}', 'Cached, updated {0}'],
+  'ui.quotaCacheTip': ['本次刷新失败或受限，显示缓存数据：{0}', 'Refresh failed or partial; showing cached data: {0}'],
+  'ui.syncJustNow': ['刚刚', 'just now'],
+  'ui.syncMinsAgo': ['{0} 分钟前', '{0}m ago'],
+  'ui.syncHoursAgo': ['{0} 小时前', '{0}h ago'],
+  'ui.syncDaysAgo': ['{0} 天前', '{0}d ago'],
+  'ui.quotaSyncedAt': ['同步于 {0}', 'Synced {0}'],
+  'ui.quotaStaleCache': ['旧缓存，同步于 {0}', 'Stale cache, synced {0}'],
+  'ui.resetExpiredStale': ['已过重置点，待刷新', 'Past reset time, refresh needed'],
   'ui.removeT': ['从号池移除', 'Remove from pool'],
   'ui.confirmRemove': ['确定从号池移除 {0} ？', 'Remove {0} from the pool?'],
   'ui.deleteTitle': ['删除账号', 'Delete Account'],
@@ -569,8 +449,6 @@ const S: Record<string, [string, string]> = {
   'ui.ariaEnable': ['启用账号', 'Enable account'],
   'ui.ariaDisable': ['禁用账号', 'Disable account'],
   'ui.active': ['活跃', 'Active'],
-
-  // ── 统计面板（lp.*，注入 Webview）──
   'lp.title': ['算力与号池统计', 'Compute & Pool Stats'],
   'lp.privacy': ['隐私', 'Privacy'],
   'lp.privacyTitle': ['隐私模式：隐藏邮箱等敏感信息', 'Privacy mode: hide emails and other sensitive info'],
@@ -769,33 +647,16 @@ const S: Record<string, [string, string]> = {
   'lp.switchMarkerFrom': ['切换自：{0}', 'From: {0}'],
   'lp.switchLegend': ['切号标记', 'Account switch'],
 };
-
-/** 取文案；{0}{1} 为占位符 */
 export function t(key: string, ...args: (string | number)[]): string {
   const e = S[key];
   if (!e) return key;
-  const lang = getLang();
-  let s = lang === 'zh' ? e[0] : e[1];
-  args.forEach((a, i) => {
-    s = s.split('{' + i + '}').join(String(a));
-  });
+  let s = getLang() === 'zh' ? e[0] : e[1];
+  for (let i = 0; i < args.length; i++) s = s.split('{' + i + '}').join(String(args[i]));
   return s;
 }
-
-/**
- * 取某前缀下的全部文案（去掉前缀后返回），供注入 Webview：
- *   localeBundle('ui.') → { myAccounts: '我的账号', ... }
- */
 export function localeBundle(prefix: string): Record<string, string> {
-  const idx = getLang() === 'zh' ? 0 : 1;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(S)) {
-    if (k.startsWith(prefix)) out[k.slice(prefix.length)] = v[idx];
-  }
+  const idx = getLang() === 'zh' ? 0 : 1, out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(S)) if (k.startsWith(prefix)) out[k.slice(prefix.length)] = v[idx];
   return out;
 }
-
-/** 仅供 scripts/check-i18n.js 门控校验使用：导出完整字典（勿在业务代码中调用） */
-export function __dictForCheck(): Record<string, [string, string]> {
-  return S;
-}
+export function __dictForCheck(): Record<string, [string, string]> { return S; }

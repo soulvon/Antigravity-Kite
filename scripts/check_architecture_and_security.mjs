@@ -72,7 +72,10 @@ gate('A2.2 i18n 字典零 mw* 多开僵尸词条', zombieKeys.length === 0, zomb
 let vsceFiles = [];
 let vsceErr = '';
 try {
-  const out = execSync('npx vsce ls', { cwd: root, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  const localVsce = path.join(root, 'node_modules', '@vscode', 'vsce', 'vsce');
+  const out = fs.existsSync(localVsce)
+    ? execFileSync(process.execPath, [localVsce, 'ls'], { cwd: root, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] })
+    : execSync('npx vsce ls', { cwd: root, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
   vsceFiles = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 } catch (err) {
   vsceErr = err instanceof Error ? err.message : String(err);
