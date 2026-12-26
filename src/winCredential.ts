@@ -1,6 +1,8 @@
-/** Windows 凭据管理器读写（gemini:antigravity；优先原生 Helper，回退 PowerShell + 预编译 DLL） */
+/** Windows 凭据管理器读写（gemini:antigravity + 2.40+ gemini:antigravity-unified；原生 Helper 优先，回退 PS+DLL） */
 import * as cp from 'child_process';
 import { createHash } from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { getAppDataDir } from './platformPaths';
 import { ensureWinNativeHelper, runWinCredRead, runWinCredWrite, WIN32_CREDENTIAL_CS_STRUCT } from './winNativeHelper';
@@ -8,6 +10,10 @@ import { logWarn } from './logger';
 import { t } from './i18n';
 
 export const IDE_CRED_TARGET = 'gemini:antigravity';
+export const IDE_UNIFIED_CRED_TARGET = 'gemini:antigravity-unified';
+export const IDE_UNIFIED_CRED_USER = 'antigravity-unified';
+
+const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:';
 
 function assertWindowsCredAvailable(): void {
   if (process.platform !== 'win32') throw new Error(t('credWindowsOnly'));
@@ -18,10 +24,13 @@ export interface IdeCredential {
   auth_method: string;
   id_token_email: string;
   writer_id: string;
+  unified?: boolean;
+  id_token?: string;
 }
 export interface PsCredJsonResponse { ok?: boolean; error?: string; user?: string; blobBase64?: string; oldBlobBase64?: string; oldUser?: string; }
 export interface IdeCredentialReadResult { ok: boolean; user?: string; blobBase64?: string; parsed?: IdeCredential; error?: string; }
 export interface IdeCredentialSwapResult { ok: boolean; error?: string; previous?: IdeCredential; previousUser?: string; }
+export interface UnifiedCredentialSyncResult { ok: boolean; written: boolean; skipped?: boolean; existed?: boolean; error?: string; }
 
 const CS_SOURCE_LINES = [
   'using System;',
@@ -109,6 +118,52 @@ function renderPs(mode: 'Read' | 'Write' | 'Swap', target: string, user: string,
 
 const parseBlob = (b64: string): IdeCredential => JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as IdeCredential;
 
+export function hasUnifiedSessionMarker(): boolean {
+  try {
+    return fs.existsSync(path.join(os.homedir(), '.gemini', 'antigravity-unified-session'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 原地合并构建 Windows 2.40+ Unified 凭据 JSON（纯 UTF-8 明文，严禁加 macOS 专用 go-keyring-base64: 前缀）
+ */
+export function buildUnifiedCredentialJson(
+  existingRaw: string | null | undefined,
+  params: { email: string; accessToken: string; refreshToken: string; expiryMs: number; idToken?: string; authMethod?: string; writerId?: string },
+): string {
+  let obj: Record<string, unknown> = {};
+  const trimmed = typeof existingRaw === 'string' ? existingRaw.trim() : '';
+  if (trimmed) {
+    try {
+      const decoded = trimmed.startsWith(GO_KEYRING_B64_PREFIX)
+        ? Buffer.from(trimmed.slice(GO_KEYRING_B64_PREFIX.length).trim(), 'base64').toString('utf8')
+        : trimmed;
+      const parsed = JSON.parse(decoded);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = { ...(parsed as Record<string, unknown>) };
+    } catch (e) {
+      logWarn('winCred.unified.parseOldFail', e instanceof Error ? e.message : String(e));
+    }
+  }
+  const existingToken = obj.token && typeof obj.token === 'object' && !Array.isArray(obj.token)
+    ? { ...(obj.token as Record<string, unknown>) }
+    : {};
+  existingToken.access_token = params.accessToken;
+  existingToken.token_type = 'Bearer';
+  existingToken.refresh_token = params.refreshToken;
+  existingToken.expiry = isoWithLocalOffset(params.expiryMs);
+  existingToken.expires_in = 3599;
+  obj.token = existingToken;
+  if (!obj.auth_method) obj.auth_method = params.authMethod || 'consumer';
+  obj.unified = true;
+  obj.id_token_email = params.email;
+  if (params.idToken) obj.id_token = params.idToken;
+  else if ('id_token' in obj) delete obj.id_token;
+  if (params.writerId && !obj.writer_id) obj.writer_id = params.writerId;
+  return JSON.stringify(obj);
+}
+
 export async function readIdeCredential(targetOverride?: string): Promise<IdeCredentialReadResult> {
   try {
     assertWindowsCredAvailable();
@@ -191,6 +246,40 @@ export async function swapIdeCredential(
   } catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
 }
 
+/**
+ * 同步 Windows Antigravity 2.40+ Unified 凭据槽位（gemini:antigravity-unified）
+ * 仅在槽位已存在或 ~/.gemini/antigravity-unified-session 存在（或显式 forceCreate）时写入，并执行写后读回校验
+ */
+export async function syncUnifiedIdeCredential(
+  params: { email: string; accessToken: string; refreshToken: string; expiryMs: number; idToken?: string; authMethod?: string; writerId?: string },
+  opts?: { forceCreate?: boolean; preRead?: IdeCredentialReadResult },
+): Promise<UnifiedCredentialSyncResult> {
+  if (process.platform !== 'win32') return { ok: true, written: false, skipped: true };
+  try {
+    const existing = opts?.preRead ?? await readIdeCredential(IDE_UNIFIED_CRED_TARGET);
+    const existed = existing.ok && Boolean(existing.blobBase64);
+    const markerExists = hasUnifiedSessionMarker();
+    if (!existed && !markerExists && !opts?.forceCreate) {
+      return { ok: true, written: false, skipped: true, existed: false };
+    }
+    const existingRaw = existed ? Buffer.from(existing.blobBase64!, 'base64').toString('utf8') : null;
+    const updatedJson = buildUnifiedCredentialJson(existingRaw, params);
+    const b64 = Buffer.from(updatedJson, 'utf8').toString('base64');
+    const writeUser = (existed && existing.user) ? existing.user : IDE_UNIFIED_CRED_USER;
+    const wRes = await writeIdeCredentialBlob(b64, writeUser, IDE_UNIFIED_CRED_TARGET);
+    if (!wRes.ok) return { ok: false, written: false, existed, error: wRes.error || 'Unified CredWriteW failed' };
+
+    const verify = await readIdeCredential(IDE_UNIFIED_CRED_TARGET);
+    const readBack = verify.ok && verify.blobBase64 ? Buffer.from(verify.blobBase64, 'base64').toString('utf8').trim() : '';
+    if (readBack !== updatedJson) {
+      return { ok: false, written: false, existed, error: 'Unified credential readback mismatch' };
+    }
+    return { ok: true, written: true, existed };
+  } catch (e) {
+    return { ok: false, written: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 export function isoWithLocalOffset(ms: number): string {
   const d = new Date(ms), off = -d.getTimezoneOffset(), abs = Math.abs(off);
   const p = (n: number, l = 2) => String(n).padStart(l, '0');
@@ -198,11 +287,12 @@ export function isoWithLocalOffset(ms: number): string {
 }
 
 export function buildIdeCredentialBlob(params: {
-  email: string; accessToken: string; refreshToken: string; expiryMs: number; authMethod?: string; writerId?: string;
+  email: string; accessToken: string; refreshToken: string; expiryMs: number; authMethod?: string; writerId?: string; idToken?: string;
 }): { blobBase64: string; parsed: IdeCredential } {
   const parsed: IdeCredential = {
     token: { access_token: params.accessToken, token_type: 'Bearer', refresh_token: params.refreshToken, expiry: isoWithLocalOffset(params.expiryMs), expires_in: 3599 },
     auth_method: params.authMethod || 'consumer', id_token_email: params.email, writer_id: params.writerId || '',
+    ...(params.idToken ? { id_token: params.idToken } : {}),
   };
   return { blobBase64: Buffer.from(JSON.stringify(parsed), 'utf8').toString('base64'), parsed };
 }

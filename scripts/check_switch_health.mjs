@@ -58,7 +58,7 @@ check('H6b 切号链路调用 pokeGuard', /switch\.hot\.identity[\s\S]{0,400}pok
 // H7 禁止双刷 token：seamlessSwitch 必须接受外部 token，且调用方传参
 check('H7a seamlessSwitch 接受 preparedExternal', /seamlessSwitch\(account: StoredAccount, preparedExternal\?: PreparedSwitchToken\)/.test(ss));
 check('H7b 外部 token 优先于内部刷新', /preparedExternal\s*\?[\s\S]{0,80}token: preparedExternal/.test(ss));
-check('H7c 切号链路传入 prepared.token', /seamlessSwitch\(account, prepared\.token\)/.test(sw));
+check('H7c 切号链路传入预备 IDE token（杜绝二次刷新）', /seamlessSwitch\(account,\s*(?:prepared\.token|tok)\)/.test(sw));
 
 // H8 凭据 P/Invoke 预编译 DLL（首次编译、后续加载；文件名绑定源码 hash）
 check('H8a DLL 文件名绑定 C# 源码 hash（杜绝旧 DLL）', cred.includes('createHash') && /KiteWinCred_\$\{/.test(cred));

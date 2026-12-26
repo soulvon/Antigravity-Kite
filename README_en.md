@@ -6,7 +6,7 @@
 
 **Switch without restart · Real dual-window quotas for Claude / Gemini / Gemini 4 · Auto-confirm security notice · Bilingual UI**
 
-[![Version](https://img.shields.io/badge/version-1.5.10-blue?style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.6.0-blue?style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square)]()
 [![GitHub release](https://img.shields.io/github/v/release/soulvon/Antigravity-Kite?color=orange&style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases)
@@ -47,7 +47,7 @@ Sidebar account card flow: **single-column vertical quota bars for Claude / Gemi
 
 ### Option 1: Extensions panel (recommended)
 
-1. Download the latest `antigravity-kite-1.5.10.vsix` ([GitHub Releases](https://github.com/soulvon/Antigravity-Kite/releases/latest));
+1. Download the latest `antigravity-kite-1.6.0.vsix` ([GitHub Releases](https://github.com/soulvon/Antigravity-Kite/releases/latest));
 2. Open the **Antigravity IDE**;
 3. Open the Extensions view (`Ctrl+Shift+X` / macOS `Cmd+Shift+X`);
 4. Click the `...` menu ➔ **"Install from VSIX..."**;
@@ -56,7 +56,7 @@ Sidebar account card flow: **single-column vertical quota bars for Claude / Gemi
 ### Option 2: Command line
 
 ```bash
-antigravity-ide --install-extension antigravity-kite-1.5.10.vsix --force
+antigravity-ide --install-extension antigravity-kite-1.6.0.vsix --force
 ```
 
 ---
@@ -102,7 +102,7 @@ antigravity-ide --install-extension antigravity-kite-1.5.10.vsix --force
 - **Cross-window sync**: the pool lives in a shared file; all windows follow in real time.
 
 ### 📥 5. Multi-channel import
-- **Google OAuth**: authorize in the browser and add to the pool in one step;
+- **Google OAuth dual-channel sign-in (2.40+ Unified ready)**: Defaults to the Antigravity 2.40+ Unified channel to avoid ~1h legacy refresh sign-outs, supports Legacy Personal / Enterprise GCP switching, auto-merges dual-channel grants per email, and warns before switching legacy-only accounts with one-click upgrade;
 - **Extract current session**: pull the currently logged-in account into the pool;
 - **Ecosystem**: interops with Cockpit Tools and Antigravity Manager pools, plus JSON file import.
 

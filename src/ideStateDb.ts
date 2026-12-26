@@ -1,4 +1,4 @@
-/** Antigravity IDE 状态库（state.vscdb）直写与读取支持（node:sqlite + protobuf） */
+/** Antigravity IDE 状态库（state.vscdb）直写与读取支持（node:sqlite + protobuf + authState JSON） */
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,14 +12,16 @@ export interface IdeTokenInfo {
   expiryDateSeconds?: number;
   idToken?: string;
   isGcpTos?: boolean;
+  projectId?: string;
 }
 export interface IdeStateSwitchResult { dbWritten: boolean; dbPath: string; error?: string; }
 export interface IdeStateSwitchOptions { dbPath?: string; }
-interface TopicEntry { sentinelKey: string; payload: Buffer; }
+interface TopicEntry { sentinelKey: string; rowValue: string; }
 
 const OAUTH_TOKEN_KEY = 'antigravityUnifiedStateSync.oauthToken';
 const USER_STATUS_KEY = 'antigravityUnifiedStateSync.userStatus';
 const OAUTH_SENTINEL = 'oauthTokenInfoSentinelKey';
+const AUTH_STATE_SENTINEL = 'authStateWithContextSentinelKey';
 const USER_STATUS_SENTINEL = 'userStatusSentinelKey';
 
 function encodeVarint(value: number): Buffer {
@@ -40,9 +42,13 @@ const encodeLenDelim = (f: number, bytes: Buffer) => Buffer.concat([encodeTag(f,
 const encodeStringField = (f: number, value: string) => encodeLenDelim(f, Buffer.from(value, 'utf8'));
 const encodeVarintField = (f: number, value: number) => Buffer.concat([encodeTag(f, 0), encodeVarint(value)]);
 
-function createTopicEntry(sentinelKey: string, payload: Buffer): Buffer {
-  const row = encodeStringField(1, payload.toString('base64'));
+function createRawTopicEntry(sentinelKey: string, rowValue: string): Buffer {
+  const row = encodeStringField(1, rowValue);
   return encodeLenDelim(1, Buffer.concat([encodeStringField(1, sentinelKey), encodeLenDelim(2, row)]));
+}
+
+function createTopicEntry(sentinelKey: string, payload: Buffer): Buffer {
+  return createRawTopicEntry(sentinelKey, payload.toString('base64'));
 }
 
 function readVarint(buf: Buffer, offset: number): { value: number; next: number } {
@@ -57,16 +63,6 @@ function readVarint(buf: Buffer, offset: number): { value: number; next: number 
   return { value: result, next: off };
 }
 
-function skipVarint(buf: Buffer, offset: number): number {
-  let off = offset, count = 0;
-  while (true) {
-    if (off >= buf.length) throw new Error('Protobuf varint truncated');
-    const b = buf[off++];
-    if (++count > 10) throw new Error('Protobuf varint overflow');
-    if ((b & 0x80) === 0) return off;
-  }
-}
-
 function readLenDelim(buf: Buffer, offset: number): { bytes: Buffer; next: number } {
   const { value: len, next } = readVarint(buf, offset);
   if (!Number.isSafeInteger(len) || len < 0 || next + len > buf.length) {
@@ -77,7 +73,7 @@ function readLenDelim(buf: Buffer, offset: number): { bytes: Buffer; next: numbe
 
 function forEachProtobufField(
   buf: Buffer,
-  visitor: (fieldNum: number, wireType: number, bytes?: Buffer, start?: number, end?: number) => boolean | void,
+  visitor: (fieldNum: number, wireType: number, bytes?: Buffer, start?: number, end?: number, varintValue?: number) => boolean | void,
   strict = false,
 ): void {
   let off = 0;
@@ -88,12 +84,15 @@ function forEachProtobufField(
     const wireType = tag.value & 7;
     off = tag.next;
     let bytes: Buffer | undefined;
+    let varintValue: number | undefined;
     if (wireType === 2) {
       const v = readLenDelim(buf, off);
       off = v.next;
       bytes = v.bytes;
     } else if (wireType === 0) {
-      off = skipVarint(buf, off);
+      const v = readVarint(buf, off);
+      off = v.next;
+      varintValue = v.value;
     } else if (wireType === 5) {
       if (off + 4 > buf.length) { if (strict) throw new Error('Protobuf fixed32 truncated'); break; }
       off += 4;
@@ -104,11 +103,11 @@ function forEachProtobufField(
       if (strict) throw new Error(`Unsupported UserStatus protobuf wireType: ${wireType}`);
       break;
     }
-    if (visitor(fieldNum, wireType, bytes, start, off) === false) break;
+    if (visitor(fieldNum, wireType, bytes, start, off, varintValue) === false) break;
   }
 }
 
-function decodeRowBase64(rowBytes: Buffer): string {
+function decodeRowString(rowBytes: Buffer): string {
   let out = '';
   forEachProtobufField(rowBytes, (fieldNum, wireType, bytes) => {
     if (fieldNum === 1 && wireType === 2 && bytes) { out = bytes.toString('utf8'); return false; }
@@ -120,26 +119,30 @@ function decodeTopicEntries(blob: Buffer): TopicEntry[] {
   const entries: TopicEntry[] = [];
   forEachProtobufField(blob, (_f, wt, entryBytes) => {
     if (wt !== 2 || !entryBytes) return false;
-    let sentinelKey = '', payloadB64 = '';
+    let sentinelKey = '', rowValue = '';
     forEachProtobufField(entryBytes, (fieldNum, wireType, bytes) => {
       if (wireType !== 2 || !bytes) return;
       if (fieldNum === 1) sentinelKey = bytes.toString('utf8');
-      else if (fieldNum === 2) payloadB64 = decodeRowBase64(bytes);
+      else if (fieldNum === 2) rowValue = decodeRowString(bytes);
     });
-    if (sentinelKey) entries.push({ sentinelKey, payload: Buffer.from(payloadB64.trim(), 'base64') });
+    if (sentinelKey) entries.push({ sentinelKey, rowValue });
   });
   return entries;
 }
 
-function replaceTopicEntry(blob: Buffer, sentinelKey: string, newPayload: Buffer): Buffer {
+function replaceTopicEntryRaw(blob: Buffer, sentinelKey: string, newRowValue: string): Buffer {
   const entries = decodeTopicEntries(blob);
   let replaced = false;
   const next = entries.map((e) => {
-    if (e.sentinelKey === sentinelKey) { replaced = true; return { sentinelKey, payload: newPayload }; }
+    if (e.sentinelKey === sentinelKey) { replaced = true; return { sentinelKey, rowValue: newRowValue }; }
     return e;
   });
-  if (!replaced) next.push({ sentinelKey, payload: newPayload });
-  return Buffer.concat(next.map((e) => createTopicEntry(e.sentinelKey, e.payload)));
+  if (!replaced) next.push({ sentinelKey, rowValue: newRowValue });
+  return Buffer.concat(next.map((e) => createRawTopicEntry(e.sentinelKey, e.rowValue)));
+}
+
+function replaceTopicEntry(blob: Buffer, sentinelKey: string, newPayload: Buffer): Buffer {
+  return replaceTopicEntryRaw(blob, sentinelKey, newPayload.toString('base64'));
 }
 
 function createOAuthInfo(token: IdeTokenInfo): Buffer {
@@ -151,6 +154,27 @@ function createOAuthInfo(token: IdeTokenInfo): Buffer {
   if (token.idToken) parts.push(encodeStringField(5, token.idToken));
   if (token.isGcpTos) parts.push(encodeVarintField(6, 1));
   return Buffer.concat(parts);
+}
+
+function createAuthStateContextJson(token: IdeTokenInfo): string {
+  const rawExp = typeof token.expiryDateSeconds === 'number' && Number.isFinite(token.expiryDateSeconds)
+    ? token.expiryDateSeconds
+    : Math.floor(Date.now() / 1000) + 3600;
+  const expiryMs = rawExp > 10_000_000_000 ? rawExp : rawExp * 1000;
+  return JSON.stringify({
+    state: 'signedIn',
+    context: {
+      project: token.projectId || 'aicode-consumers',
+      showProjectError: false,
+      errorMessage: '',
+      ineligibleMessage: '',
+    },
+    token: {
+      accessToken: token.accessToken,
+      refreshToken: token.refreshToken || '',
+      expiry: expiryMs,
+    },
+  });
 }
 
 const createMinimalUserStatus = (email: string) => Buffer.concat([encodeStringField(2, email), encodeStringField(2, email)]);
@@ -212,7 +236,7 @@ function readStateItemValue(dbPath: string, key: string): string | null {
   }
 }
 
-export function readIdeOAuthTokenFromDb(dbPath: string): { accessToken?: string; refreshToken?: string } {
+export function readIdeOAuthTokenFromDb(dbPath: string): { accessToken?: string; refreshToken?: string; idToken?: string; isGcpTos?: boolean } {
   const stateValue = readStateItemValue(dbPath, OAUTH_TOKEN_KEY);
   if (!stateValue) throw new Error(t('lrNoToken'));
   let entries: TopicEntry[] = [];
@@ -220,12 +244,17 @@ export function readIdeOAuthTokenFromDb(dbPath: string): { accessToken?: string;
   catch (e) { logWarn('ideStateDb.oauthDecode.fail', { dbPath, error: e instanceof Error ? e.message : String(e) }); }
   const entry = entries.find((e) => e.sentinelKey === OAUTH_SENTINEL);
   if (!entry) throw new Error(t('lrNoSentinel'));
-  const result: { accessToken?: string; refreshToken?: string } = {};
+  const result: { accessToken?: string; refreshToken?: string; idToken?: string; isGcpTos?: boolean } = {};
+  const payload = Buffer.from(entry.rowValue.trim(), 'base64');
   try {
-    forEachProtobufField(entry.payload, (f, wt, bytes) => {
-      if (wt !== 2 || !bytes) return;
-      if (f === 1) result.accessToken = bytes.toString('utf8');
-      else if (f === 3) result.refreshToken = bytes.toString('utf8');
+    forEachProtobufField(payload, (f, wt, bytes, _s, _e, varintVal) => {
+      if (wt === 2 && bytes) {
+        if (f === 1) result.accessToken = bytes.toString('utf8');
+        else if (f === 3) result.refreshToken = bytes.toString('utf8');
+        else if (f === 5) result.idToken = bytes.toString('utf8');
+      } else if (wt === 0 && f === 6) {
+        result.isGcpTos = Boolean(varintVal);
+      }
     });
   } catch (e) { logWarn('ideStateDb.oauthPayload.partial', { dbPath, error: e instanceof Error ? e.message : String(e) }); }
   return result;
@@ -240,8 +269,9 @@ export function readIdeUserStatusFromDb(dbPath: string): { email?: string; name?
   if (!entry) return {};
 
   let emailPrimary: string | undefined, emailFallback: string | undefined, name: string | undefined;
+  const payload = Buffer.from(entry.rowValue.trim(), 'base64');
   try {
-    forEachProtobufField(entry.payload, (f, wt, bytes) => {
+    forEachProtobufField(payload, (f, wt, bytes) => {
       if (wt !== 2 || !bytes) return;
       const str = bytes.toString('utf8');
       if (!str) return;
@@ -271,17 +301,22 @@ export function switchIdeStateIdentity(email: string, token: IdeTokenInfo, optio
     const probe = getStmt.get(OAUTH_TOKEN_KEY);
     if (!probe?.value) return { dbWritten: false, dbPath, error: t('errStateDbNoOauth') };
 
-    const newBlob = replaceTopicEntry(Buffer.from(probe.value, 'base64'), OAUTH_SENTINEL, createOAuthInfo(token));
+    let newBlob = replaceTopicEntry(Buffer.from(probe.value, 'base64'), OAUTH_SENTINEL, createOAuthInfo(token));
+    newBlob = replaceTopicEntryRaw(newBlob, AUTH_STATE_SENTINEL, createAuthStateContextJson(token));
+
     const statusRow = getStmt.get(USER_STATUS_KEY);
     const existingStatusBlob = statusRow?.value ? Buffer.from(String(statusRow.value), 'base64') : null;
     const existingEntry = existingStatusBlob?.length
       ? decodeTopicEntries(existingStatusBlob).find((e) => e.sentinelKey === USER_STATUS_SENTINEL)
       : undefined;
-    const statusPayload = existingEntry ? updateUserStatusEmail(existingEntry.payload, email) : createMinimalUserStatus(email);
+    const statusPayload = existingEntry
+      ? updateUserStatusEmail(Buffer.from(existingEntry.rowValue.trim(), 'base64'), email)
+      : createMinimalUserStatus(email);
     const statusB64 = (existingStatusBlob?.length
       ? replaceTopicEntry(existingStatusBlob, USER_STATUS_SENTINEL, statusPayload)
       : createTopicEntry(USER_STATUS_SENTINEL, statusPayload)).toString('base64');
 
+    const gcpFlagStr = token.isGcpTos ? 'true' : 'false';
     const upsert = db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
     db.exec('BEGIN IMMEDIATE');
     inTx = true;
@@ -290,9 +325,9 @@ export function switchIdeStateIdentity(email: string, token: IdeTokenInfo, optio
       [USER_STATUS_KEY, statusB64],
       ['antigravityOnboarding', 'true'],
       ['agy.onboarding.lastLoginUsername', email],
-      ['agy.onboarding.lastLoginIsGcpTos', 'false'],
+      ['agy.onboarding.lastLoginIsGcpTos', gcpFlagStr],
       ['jetski.onboarding.lastLoginUsername', email],
-      ['jetski.onboarding.lastLoginIsGcpTos', 'false'],
+      ['jetski.onboarding.lastLoginIsGcpTos', gcpFlagStr],
     ]) upsert.run(k, v);
     db.prepare('DELETE FROM ItemTable WHERE key = ?').run('jetskiStateSync.agentManagerInitState');
     db.exec('COMMIT');

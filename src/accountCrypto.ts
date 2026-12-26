@@ -1,11 +1,12 @@
 /**
  * 账号凭据磁盘静态加密（AES-256-GCM，零 vscode 依赖）
  * 格式：enc:v1:<iv_b64>:<tag_b64>:<cipher_b64>
+ * 覆盖主槽位及 channelTokens 双通道槽位全部敏感令牌字段
  */
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { StoredAccount } from './types';
+import type { OAuthClientKey, StoredAccount, StoredChannelToken } from './types';
 import { getSharedStorageDir } from './storage';
 import { atomicWriteFileSync, withFileLockSync } from './atomicFile';
 
@@ -68,25 +69,88 @@ export const encryptSecret = (plain: string, dirOverride?: string): string =>
 export const decryptSecret = (value: string, dirOverride?: string): string =>
   !value || !value.startsWith(ENC_PREFIX) ? (value || '') : decryptWithKey(value, resolveMasterKey(dirOverride, false));
 
+export function encryptChannelTokensWithKey(
+  channels: StoredAccount['channelTokens'],
+  key: Buffer,
+): StoredAccount['channelTokens'] {
+  if (!channels || typeof channels !== 'object') return undefined;
+  const out: Partial<Record<OAuthClientKey, StoredChannelToken>> = {};
+  let hasAny = false;
+  for (const [k, raw] of Object.entries(channels)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ch: StoredChannelToken = { ...raw };
+    if (typeof ch.accessToken === 'string' && ch.accessToken) ch.accessToken = encryptWithKey(ch.accessToken, key);
+    if (typeof ch.refreshToken === 'string' && ch.refreshToken) ch.refreshToken = encryptWithKey(ch.refreshToken, key);
+    if (typeof ch.idToken === 'string' && ch.idToken) ch.idToken = encryptWithKey(ch.idToken, key);
+    out[k as OAuthClientKey] = ch;
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+export function accountHasEncryptedSecret(raw: StoredAccount): boolean {
+  for (const f of SECRET_FIELDS) {
+    if (typeof raw[f] === 'string' && raw[f]!.startsWith(ENC_PREFIX)) return true;
+  }
+  if (raw.channelTokens && typeof raw.channelTokens === 'object') {
+    for (const ch of Object.values(raw.channelTokens)) {
+      if (!ch || typeof ch !== 'object') continue;
+      for (const f of SECRET_FIELDS) {
+        if (typeof ch[f] === 'string' && ch[f]!.startsWith(ENC_PREFIX)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function encryptAccountForDisk(acc: StoredAccount, dirOverride?: string, preloadedKey?: Buffer): StoredAccount {
   const { usage: _u, ...rest } = acc;
   const out: StoredAccount = { ...rest };
-  if (!SECRET_FIELDS.some((f) => typeof out[f] === 'string' && out[f]!.length > 0 && !out[f]!.startsWith(ENC_PREFIX))) return out;
+  let needsEncrypt = SECRET_FIELDS.some((f) => typeof out[f] === 'string' && out[f]!.length > 0 && !out[f]!.startsWith(ENC_PREFIX));
+  if (!needsEncrypt && out.channelTokens && typeof out.channelTokens === 'object') {
+    for (const ch of Object.values(out.channelTokens)) {
+      if (ch && SECRET_FIELDS.some((f) => typeof ch[f] === 'string' && ch[f]!.length > 0 && !ch[f]!.startsWith(ENC_PREFIX))) {
+        needsEncrypt = true; break;
+      }
+    }
+  }
+  if (!needsEncrypt) return out;
   const key = preloadedKey ?? resolveMasterKey(dirOverride, true);
   for (const f of SECRET_FIELDS) if (typeof out[f] === 'string' && out[f]!.length > 0) out[f] = encryptWithKey(out[f]!, key);
+  if (out.channelTokens) out.channelTokens = encryptChannelTokensWithKey(out.channelTokens, key);
   return out;
 }
 
 export function decryptAccountFromDisk(raw: StoredAccount, dirOverride?: string, preloadedKey?: Buffer): { account: StoredAccount; wasPlaintext: boolean } {
   let wasPlaintext = false, hasEncrypted = false;
-  for (const f of SECRET_FIELDS) {
-    const v = raw[f];
-    if (typeof v === 'string' && v.length > 0) { if (v.startsWith(ENC_PREFIX)) hasEncrypted = true; else wasPlaintext = true; }
+  const scanObj = (obj: Partial<Record<(typeof SECRET_FIELDS)[number], string>>) => {
+    for (const f of SECRET_FIELDS) {
+      const v = obj[f];
+      if (typeof v === 'string' && v.length > 0) { if (v.startsWith(ENC_PREFIX)) hasEncrypted = true; else wasPlaintext = true; }
+    }
+  };
+  scanObj(raw);
+  if (raw.channelTokens && typeof raw.channelTokens === 'object') {
+    for (const ch of Object.values(raw.channelTokens)) if (ch && typeof ch === 'object') scanObj(ch);
   }
   const account: StoredAccount = { ...raw };
-  if (hasEncrypted) {
-    const key = preloadedKey ?? resolveMasterKey(dirOverride, false);
+  const key = hasEncrypted ? (preloadedKey ?? resolveMasterKey(dirOverride, false)) : undefined;
+  if (key) {
     for (const f of SECRET_FIELDS) if (typeof account[f] === 'string' && account[f]!.startsWith(ENC_PREFIX)) account[f] = decryptWithKey(account[f]!, key);
+  }
+  if (raw.channelTokens && typeof raw.channelTokens === 'object') {
+    const nextChannels: Partial<Record<OAuthClientKey, StoredChannelToken>> = {};
+    let hasAny = false;
+    for (const [k, ch] of Object.entries(raw.channelTokens)) {
+      if (!ch || typeof ch !== 'object') continue;
+      const copy: StoredChannelToken = { ...ch };
+      if (key) {
+        for (const f of SECRET_FIELDS) if (typeof copy[f] === 'string' && copy[f]!.startsWith(ENC_PREFIX)) copy[f] = decryptWithKey(copy[f]!, key);
+      }
+      nextChannels[k as OAuthClientKey] = copy;
+      hasAny = true;
+    }
+    account.channelTokens = hasAny ? nextChannels : undefined;
   }
   return { account, wasPlaintext };
 }

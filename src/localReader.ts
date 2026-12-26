@@ -1,10 +1,13 @@
 import * as fs from 'fs';
-import { StoredAccount } from './types';
+import { OAuthClientKey, StoredAccount } from './types';
 import { t } from './i18n';
 import { logWarn } from './logger';
 import { getEffectiveCurrentUserDataDir } from './ideRuntime';
 import { resolveIdeStateDbPaths, resolveIdeStateDbPathFromUserData, readIdeOAuthTokenFromDb, readIdeUserStatusFromDb } from './ideStateDb';
-import { computeTokenFingerprint, refreshGoogleAccessToken, fetchGoogleUserInfo } from './googleOAuth';
+import {
+  BUILTIN_GCP_CLIENT_KEY, computeTokenFingerprint, fetchGoogleUserInfo,
+  inferOAuthClientKeyFromIdToken, refreshGoogleAccessToken,
+} from './googleOAuth';
 
 export function resolveLocalStateDbPath(): string {
   const effectiveUda = getEffectiveCurrentUserDataDir().trim();
@@ -21,11 +24,13 @@ export async function previewLocalAccount(existingEmails: string[]): Promise<{ e
   if (!fs.existsSync(dbPath)) throw new Error(t('lrNoLocalLogin'));
 
   let accessToken: string | undefined, refreshToken: string | undefined, idToken: string | undefined;
+  let isGcpTos: boolean | undefined, oauthClientKey: OAuthClientKey | undefined;
   let expiresAt: string | undefined, verifiedAtHash: string | undefined, verifiedAt: number | undefined;
   let tokenExpired = false, refreshSucceeded = false;
 
   try {
-    ({ accessToken, refreshToken } = readIdeOAuthTokenFromDb(dbPath));
+    ({ accessToken, refreshToken, idToken, isGcpTos } = readIdeOAuthTokenFromDb(dbPath));
+    oauthClientKey = inferOAuthClientKeyFromIdToken(idToken, isGcpTos) || (isGcpTos ? BUILTIN_GCP_CLIENT_KEY : undefined);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (msg === t('errSqliteUnavailable')) throw e;
@@ -34,11 +39,13 @@ export async function previewLocalAccount(existingEmails: string[]): Promise<{ e
 
   let userInfo: { email?: string; name?: string } = accessToken ? ((await fetchGoogleUserInfo(accessToken)) || {}) : {};
   if (!userInfo.email && refreshToken) {
-    const refreshed = await refreshGoogleAccessToken(refreshToken);
+    const refreshed = await refreshGoogleAccessToken(refreshToken, { clientKey: oauthClientKey, isGcpTos });
     if (refreshed?.accessToken) {
       refreshSucceeded = true;
       accessToken = refreshed.accessToken;
+      if (refreshed.refreshToken) refreshToken = refreshed.refreshToken;
       if (refreshed.idToken) idToken = refreshed.idToken;
+      if (refreshed.oauthClientKey) oauthClientKey = refreshed.oauthClientKey;
       const ttlSec = typeof refreshed.expiresIn === 'number' && refreshed.expiresIn > 0 ? refreshed.expiresIn : 3600;
       const now = Date.now();
       expiresAt = new Date(now + ttlSec * 1000).toISOString();
@@ -59,6 +66,8 @@ export async function previewLocalAccount(existingEmails: string[]): Promise<{ e
 
   pendingCredential = {
     email: userInfo.email, accessToken: accessToken || '', refreshToken, expiresAt, idToken,
+    ...(oauthClientKey ? { oauthClientKey } : {}),
+    ...(isGcpTos !== undefined ? { isGcpTos } : {}),
     name: userInfo.name || userInfo.email.split('@')[0], disabled: tokenExpired, verifiedAtHash, verifiedAt,
     importMeta: { source: 'local', importedAt: new Date().toISOString() },
   };

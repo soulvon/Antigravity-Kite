@@ -1,17 +1,19 @@
-/** Google OAuth 登录流程服务：支持本机回调与跨设备复制链接 + 手动粘贴回调 URL */
+/** Google OAuth 双通道登录流程服务：支持 2.40+ Unified / 企业 GCP / 旧版个人、本机回调与手动粘贴回调或授权码 */
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as http from 'http';
-import { StoredAccount } from './types';
+import { OAuthChannelChoice, OAuthClientKey, StoredAccount } from './types';
 import { t } from './i18n';
 import { logWarn } from './logger';
 import { httpRequest } from './httpClient';
 import {
-  OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_SCOPES, OAUTH_TOKEN_URL, OAUTH_AUTH_URL,
-  computeTokenFingerprint, fetchGoogleUserInfo,
+  BUILTIN_PERSONAL_CLIENT_KEY, OAUTH_SCOPES, OAUTH_TOKEN_URL, OAUTH_AUTH_URL, UNIFIED_OAUTH_SCOPE,
+  UnifiedClientMissingError, channelChoiceToClientKey, clientKeyToChannelChoice, computeTokenFingerprint,
+  fetchGoogleUserInfo, getOAuthClientCredentials, resolveUnifiedOAuthClient,
 } from './googleOAuth';
 
 const CALLBACK_PORT_START = 11451, CALLBACK_PORT_RANGE = 100, OAUTH_TIMEOUT_MS = 10 * 60 * 1000;
+const BARE_AUTH_CODE_RE = /^4\/[A-Za-z0-9._-]{10,}$/;
 
 export class OAuthCancelledError extends Error {
   constructor() { super(t('oauthCancelled')); this.name = 'OAuthCancelledError'; }
@@ -20,12 +22,13 @@ export const isOAuthCancelledError = (err: unknown): boolean =>
   err instanceof OAuthCancelledError || (err instanceof Error && err.name === 'OAuthCancelledError');
 
 export interface ParsedOAuthCallback {
-  ok: boolean; code?: string; state?: string; oauthError?: string;
+  ok: boolean; code?: string; state?: string; bareCode?: boolean; oauthError?: string;
   reason?: 'empty' | 'auth_url_not_callback' | 'oauth_error' | 'missing_code' | 'invalid_url';
 }
-export interface OAuthSessionOptions { openBrowser?: boolean; timeoutMs?: number; }
+export interface OAuthSessionOptions { openBrowser?: boolean; timeoutMs?: number; channel?: OAuthChannelChoice; }
 export interface OAuthSession {
   readonly port: number; readonly redirectUri: string; readonly state: string;
+  readonly channel: OAuthChannelChoice; readonly clientKey: OAuthClientKey;
   readonly authUrl: string; readonly promise: Promise<StoredAccount>;
   openInBrowser(): Promise<void>;
   submitCallbackUrl(rawInput: string): Promise<StoredAccount>;
@@ -43,6 +46,7 @@ export const failHtml = (message: string): string => statusPage(t('oauthFailTitl
 export function parseOAuthCallbackInput(rawInput: string): ParsedOAuthCallback {
   const trimmed = String(rawInput || '').trim().replace(/^<+|>+$/g, '').trim();
   if (!trimmed) return { ok: false, reason: 'empty' };
+  if (BARE_AUTH_CODE_RE.test(trimmed)) return { ok: true, code: trimmed, bareCode: true };
   let params: URLSearchParams;
   if (/^https?:\/\//i.test(trimmed)) {
     try {
@@ -67,12 +71,13 @@ export function parseOAuthCallbackInput(rawInput: string): ParsedOAuthCallback {
   return code ? { ok: true, code, state } : { ok: false, reason: 'missing_code', state };
 }
 
-async function exchangeCodeForAccount(code: string, redirectUri: string): Promise<StoredAccount> {
+async function exchangeCodeForAccount(code: string, redirectUri: string, clientKey: OAuthClientKey): Promise<StoredAccount> {
+  const creds = getOAuthClientCredentials(clientKey);
   const tokenRes = await httpRequest(OAUTH_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
-      code, client_id: OAUTH_CLIENT_ID, client_secret: OAUTH_CLIENT_SECRET, redirect_uri: redirectUri, grant_type: 'authorization_code',
+      code, client_id: creds.clientId, client_secret: creds.clientSecret, redirect_uri: redirectUri, grant_type: 'authorization_code',
     }).toString(),
     timeoutMs: 15_000,
   });
@@ -86,13 +91,22 @@ async function exchangeCodeForAccount(code: string, redirectUri: string): Promis
   if (!email) throw new Error(t('oauthNoEmail'));
   const now = Date.now();
   const expiresIn = typeof j.expires_in === 'number' && Number.isFinite(j.expires_in) && j.expires_in > 0 ? j.expires_in : 3600;
+  const expiresAt = new Date(now + expiresIn * 1000).toISOString();
+  const refreshToken = typeof j.refresh_token === 'string' && j.refresh_token ? j.refresh_token : undefined;
+  const idToken = typeof j.id_token === 'string' && j.id_token ? j.id_token : undefined;
+  const verifiedAtHash = computeTokenFingerprint(accessToken);
   return {
-    email, accessToken,
-    refreshToken: typeof j.refresh_token === 'string' ? j.refresh_token : undefined,
-    expiresAt: new Date(now + expiresIn * 1000).toISOString(),
+    email, accessToken, refreshToken, expiresAt,
     name: userInfo.name || email.split('@')[0],
-    idToken: typeof j.id_token === 'string' ? j.id_token : undefined,
-    verifiedAtHash: computeTokenFingerprint(accessToken), verifiedAt: now,
+    idToken,
+    oauthClientKey: clientKey,
+    isGcpTos: creds.isGcpTos,
+    ...(refreshToken ? {
+      channelTokens: {
+        [clientKey]: { accessToken, refreshToken, expiresAt, idToken, isGcpTos: creds.isGcpTos, verifiedAtHash, verifiedAt: now },
+      },
+    } : {}),
+    verifiedAtHash, verifiedAt: now,
     importMeta: { source: 'oauth', importedAt: new Date(now).toISOString() },
   };
 }
@@ -108,7 +122,6 @@ async function findAvailablePort(): Promise<number> {
     });
     if (ok) return port;
   }
-  // Windows Hyper-V / WSL2 / WinNAT 可能整段保留 11410-11609 端口（EACCES），回退至系统分配的临时回环端口
   const ephemeral = await new Promise<number>((resolve) => {
     const s = http.createServer();
     s.once('error', () => resolve(0));
@@ -124,13 +137,32 @@ async function findAvailablePort(): Promise<number> {
 }
 
 export async function createOAuthSession(options: OAuthSessionOptions = {}): Promise<OAuthSession> {
+  let clientKey = channelChoiceToClientKey(options.channel);
+  if (options.channel === undefined && !resolveUnifiedOAuthClient()) {
+    clientKey = BUILTIN_PERSONAL_CLIENT_KEY;
+  }
+  const channel = clientKeyToChannelChoice(clientKey);
+  let creds;
+  try {
+    creds = getOAuthClientCredentials(clientKey);
+  } catch (err) {
+    if (err instanceof UnifiedClientMissingError) throw new Error(t('oauthUnifiedClientMissing'));
+    throw err;
+  }
   const port = await findAvailablePort();
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const state = crypto.randomBytes(24).toString('hex');
-  const authUrl = `${OAUTH_AUTH_URL}?` + new URLSearchParams({
-    client_id: OAUTH_CLIENT_ID, redirect_uri: redirectUri, response_type: 'code',
-    scope: OAUTH_SCOPES.join(' '), state, access_type: 'offline', prompt: 'consent',
-  }).toString();
+  const queryParams: Record<string, string> = {
+    client_id: creds.clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: creds.isUnified ? UNIFIED_OAUTH_SCOPE : OAUTH_SCOPES.join(' '),
+    state,
+    access_type: 'offline',
+    prompt: 'consent',
+    ...(creds.isUnified ? {} : { include_granted_scopes: 'true' }),
+  };
+  const authUrl = `${OAUTH_AUTH_URL}?` + new URLSearchParams(queryParams).toString();
   const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : OAUTH_TIMEOUT_MS;
 
   let server: http.Server | null = null, timer: NodeJS.Timeout | null = null, settled = false;
@@ -150,7 +182,7 @@ export async function createOAuthSession(options: OAuthSessionOptions = {}): Pro
   const finishErr = (err: unknown) => { if (!settled) { settled = true; cleanup(); rejectPromise(err); } };
   const runExchange = async (code: string) => {
     if (inFlightExchange && inFlightExchange.code === code) return inFlightExchange.task;
-    const task = exchangeCodeForAccount(code, redirectUri);
+    const task = exchangeCodeForAccount(code, redirectUri, clientKey);
     const cur = { code, task };
     inFlightExchange = cur;
     try { return await task; } finally { if (inFlightExchange === cur) inFlightExchange = null; }
@@ -187,7 +219,7 @@ export async function createOAuthSession(options: OAuthSessionOptions = {}): Pro
   });
 
   const session: OAuthSession = {
-    port, redirectUri, state, authUrl, promise,
+    port, redirectUri, state, channel, clientKey, authUrl, promise,
     openInBrowser: async () => { await vscode.env.openExternal(vscode.Uri.parse(authUrl)); },
     async submitCallbackUrl(rawInput: string): Promise<StoredAccount> {
       if (settled) throw new Error(t('oauthSessionMissing'));
@@ -199,7 +231,7 @@ export async function createOAuthSession(options: OAuthSessionOptions = {}): Pro
         if (parsed.reason === 'missing_code') throw new Error(t('errOauthCallbackNoCode'));
         throw new Error(t('oauthCallbackInvalid'));
       }
-      if (!parsed.state || parsed.state !== state) throw new Error(t('oauthStateMismatch'));
+      if (!parsed.bareCode && (!parsed.state || parsed.state !== state)) throw new Error(t('oauthStateMismatch'));
       const account = await runExchange(parsed.code!);
       if (settled) throw new Error(t('oauthSessionMissing'));
       finishOk(account);
@@ -258,7 +290,7 @@ export async function submitActiveOAuthCallback(rawInput: string): Promise<Store
 }
 
 export async function runOAuthUiFlow(opts: {
-  openBrowser: boolean; copyUrl: boolean;
+  openBrowser: boolean; copyUrl: boolean; channel?: OAuthChannelChoice;
   post: (msg: Record<string, unknown>) => void;
   notify: (status: 'success' | 'error', msg: string) => void;
   onAccount: (account: StoredAccount) => Promise<void>;
@@ -266,7 +298,7 @@ export async function runOAuthUiFlow(opts: {
   let session: OAuthSession;
   let myGen = 0;
   try {
-    session = await startManagedOAuthSession({ openBrowser: opts.openBrowser });
+    session = await startManagedOAuthSession({ openBrowser: opts.openBrowser, channel: opts.channel });
     myGen = sessionGen;
   } catch (err) {
     if (!isOAuthCancelledError(err)) {
@@ -280,12 +312,15 @@ export async function runOAuthUiFlow(opts: {
     try { await vscode.env.clipboard.writeText(session.authUrl); copied = true; opts.notify('success', t('oauthUrlCopiedToast')); }
     catch (e) { logWarn('oauth.clipboard.fail', e instanceof Error ? e.message : String(e)); }
   }
-  opts.post({ type: 'oauthSession', active: true, authUrl: session.authUrl, copied, mode: opts.openBrowser ? 'browser' : 'link' });
+  opts.post({
+    type: 'oauthSession', active: true, authUrl: session.authUrl, copied,
+    channel: session.channel, clientKey: session.clientKey, mode: opts.openBrowser ? 'browser' : 'link',
+  });
   try { await opts.onAccount(await session.promise); }
   catch (err) { if (!isOAuthCancelledError(err)) opts.notify('error', t('loginFailed', err instanceof Error ? err.message : String(err))); }
   finally { if (myGen === sessionGen && (!getActiveOAuthSession() || getActiveOAuthSession() === session)) opts.post({ type: 'oauthSession', active: false }); }
 }
 
-export async function startOAuth(): Promise<StoredAccount> {
-  return (await createOAuthSession({ openBrowser: true })).promise;
+export async function startOAuth(channel?: OAuthChannelChoice): Promise<StoredAccount> {
+  return (await createOAuthSession({ openBrowser: true, channel })).promise;
 }

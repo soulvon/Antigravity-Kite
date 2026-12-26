@@ -1,6 +1,7 @@
 /** 底部状态栏管理器（7 档传统样式 + 默认 pulse 灵动最佳视图） */
 import * as vscode from 'vscode';
 import * as accountStore from './accountStore';
+import { getAccountChannelBadge } from './googleOAuth';
 import { t } from './i18n';
 import { LiveContextSnapshot } from './liveContextMeter';
 import { LIVE_CONTEXT_CMD, LiveContextStatusBar } from './liveContextStatusBar';
@@ -32,6 +33,7 @@ export interface StatusBarDeps {
   refreshAll?: () => Promise<void>;
   openSettings?: () => void;
   openAppearanceSettings?: () => void;
+  openUnifiedOAuth?: () => void;
   getPrivacy?: () => boolean;
   getUsageError?: (email: string) => string | undefined;
   getLiveContext?: () => LiveContextSnapshot | null;
@@ -240,6 +242,9 @@ export class StatusBarManager implements vscode.Disposable {
       md.appendMarkdown(`${pickHealthMark(health).icon} **${this._healthShortLabel(health)}**${health.detail ? ` —— ${escMd(health.detail.replace(/\|/g, '/'))}` : ''}\n\n`);
       if (health.checkedAt) md.appendMarkdown(`_${t('sbHealthCheckedAt')} ${new Date(health.checkedAt).toLocaleString()}_\n\n`);
     }
+    if (account && getAccountChannelBadge(account) === 'personal') {
+      md.appendMarkdown(`$(warning) **${t('sbLegacyTooltipWarn')}**\n\n`);
+    }
     if (usage && usage.models.length > 0) {
       for (const m of usage.models) {
         const w = Math.max(0, Math.min(100, m.remainingPercent));
@@ -299,9 +304,17 @@ export class StatusBarManager implements vscode.Disposable {
         if (typeof usage.availableAICredits === 'number' && usage.availableAICredits > 0) details.push(formatCredits(usage.availableAICredits));
       }
       const tier = usage?.tierId ? displayTierLabel(String(usage.tierId)) : '';
+      const badge = getAccountChannelBadge(a);
+      const channelTag = badge === 'dual'
+        ? t('sbChannelDual')
+        : badge === 'unified'
+          ? t('sbChannelUnified')
+          : badge === 'gcp'
+            ? t('sbChannelGcp')
+            : t('sbChannelLegacyShort');
       return {
         label: `${iconOf(a)} ${displayName(a.email, privacy)}`,
-        description: [isCurrent ? t('sbCurrent') : (a.name || ''), tier && tier !== 'Free' ? tier : ''].filter(Boolean).join(' · ') || undefined,
+        description: [isCurrent ? t('sbCurrent') : (a.name || ''), tier && tier !== 'Free' ? tier : '', channelTag].filter(Boolean).join(' · ') || undefined,
         detail: details.length > 0 ? details.join(' | ') : (a.disabled ? t('sbDisabled') : t('sbAvailable')),
         type: 'account', email: a.email,
       };
@@ -338,6 +351,20 @@ export class StatusBarManager implements vscode.Disposable {
     if (!account) return;
     if (account.disabled) { notifyUi('warning', t('sbAccountDisabled', account.email)); return; }
     if (account.email.toLowerCase() === curLower) { notifyUi('info', t('sbAlreadyCurrent', account.email)); return; }
+    if (getAccountChannelBadge(account) === 'personal') {
+      const reauthBtn = t('sbLegacySwitchReauth'), proceedBtn = t('sbLegacySwitchProceed');
+      const choice = await vscode.window.showWarningMessage(
+        t('sbLegacySwitchWarn', displayName(account.email, privacy)),
+        reauthBtn,
+        proceedBtn,
+      );
+      if (choice === reauthBtn) {
+        if (this._deps.openUnifiedOAuth) this._deps.openUnifiedOAuth();
+        else await vscode.commands.executeCommand(OPEN_SIDEBAR_CMD);
+        return;
+      }
+      if (choice !== proceedBtn) return;
+    }
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: t('sbSwitching', account.email), cancellable: false }, async () => {
       try { await switchRequest?.(account.email); await onAccountSwitched?.(account.email); this.update(); }
       catch (err) { notifyUi('error', t('sbSwitchFail', err instanceof Error ? err.message : String(err))); }

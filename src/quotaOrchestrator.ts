@@ -2,6 +2,7 @@
 import * as vscode from 'vscode';
 import * as accountStore from './accountStore';
 import { readActiveAccount } from './geminiFiles';
+import { readLocalExternalQuotaSnapshot } from './importService';
 import { extractPoolsFromModels, UsageTracker } from './usageTracker';
 import * as usageService from './usageService';
 import { AccountHealth, StoredAccount, UsageSnapshot } from './types';
@@ -63,9 +64,34 @@ export class QuotaOrchestrator implements vscode.Disposable {
   isCacheStale(): boolean { return this._isTargetStale(); }
   _setUnfocusedSinceForTest(ts: number | null): void { this._unfocusedSince = ts; }
 
+  async ingestExternalSnapshots(snapshots?: Record<string, UsageSnapshot>): Promise<number> {
+    if (!snapshots || typeof snapshots !== 'object') return 0;
+    let applied = 0;
+    for (const [rawEmail, snap] of Object.entries(snapshots)) {
+      if (!snap || !Array.isArray(snap.models) || snap.models.length === 0) continue;
+      const cacheKey = rawEmail.trim().toLowerCase();
+      if (!cacheKey) continue;
+      const prev = this._usageCache.get(cacheKey);
+      const prevTs = typeof prev?.updatedAt === 'number' && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0;
+      const nextTs = typeof snap.updatedAt === 'number' && Number.isFinite(snap.updatedAt) ? snap.updatedAt : Date.now();
+      if (prev && prev.models.length > 0 && prevTs >= nextTs) continue;
+      this._usageCache.set(cacheKey, snap);
+      this._usageErrors.delete(cacheKey);
+      this._bridge.onUsageUpdated?.(rawEmail, resolveEffectiveUsage(snap) ?? snap);
+      applied++;
+    }
+    if (applied > 0) {
+      this._usageCacheLastRefresh = Date.now();
+      await this._saveUsageCache();
+      logInfo('usage.ingest.external', { applied });
+    }
+    return applied;
+  }
+
   async refreshOneAccountUsage(email: string, opts: { batch?: boolean; localLsOnly?: boolean } = {}): Promise<UsageSnapshot | null> {
     const lower = email.toLowerCase();
-    const account = accountStore.getAll().find((a) => a.email.toLowerCase() === lower && !a.disabled);
+    const allowDisabled = !opts.batch && !opts.localLsOnly;
+    const account = accountStore.getAll().find((a) => a.email.toLowerCase() === lower && (allowDisabled || !a.disabled));
     if (!account) return null;
     const cacheKey = account.email.toLowerCase();
     const dedupKey = `${cacheKey}:${opts.localLsOnly ? 'ls' : 'full'}`;
@@ -87,13 +113,21 @@ export class QuotaOrchestrator implements vscode.Disposable {
 
     try {
       let snapshot: UsageSnapshot | null = null;
-      let source: 'localLs' | 'cloud' = 'cloud';
+      let source: 'localLs' | 'localExternal' | 'cloud' = 'cloud';
       if (isActive) {
         snapshot = await usageService.fetchUsageFromLocalLs(account.email);
         if (snapshot) source = 'localLs';
         else if (opts.localLsOnly) {
-          logInfo('usage.refresh.skip.local_ls_unavailable', { email: account.email });
-          return null;
+          const extSnap = readLocalExternalQuotaSnapshot(account.email);
+          const prevTs = typeof prevSnap?.updatedAt === 'number' && Number.isFinite(prevSnap.updatedAt) ? prevSnap.updatedAt : 0;
+          const extTs = typeof extSnap?.updatedAt === 'number' && Number.isFinite(extSnap.updatedAt) ? extSnap.updatedAt : 0;
+          if (extSnap && extTs > prevTs) {
+            snapshot = extSnap;
+            source = 'localExternal';
+          } else {
+            logInfo('usage.refresh.skip.local_ls_unavailable', { email: account.email });
+            return null;
+          }
         }
       } else if (opts.localLsOnly) {
         return null;
@@ -236,8 +270,20 @@ export class QuotaOrchestrator implements vscode.Disposable {
   private _isCurrentActiveEmail(email: string): boolean { const active = this._currentActiveEmailLower(); return Boolean(active) && email.trim().toLowerCase() === active; }
   private _resolveActiveEnabledAccount(): StoredAccount | undefined { const low = this._currentActiveEmailLower(); return low ? accountStore.getAll().find((a) => !a.disabled && a.email.toLowerCase() === low) : undefined; }
   private _listManualBatchTargets(): StoredAccount[] {
-    const activeLower = this._currentActiveEmailLower(), list = accountStore.getAll().filter((a) => !a.disabled && a.health?.status !== 'banned');
-    return activeLower ? list.sort((a, b) => (a.email.toLowerCase() === activeLower ? 0 : 1) - (b.email.toLowerCase() === activeLower ? 0 : 1)) : list;
+    const activeLower = this._currentActiveEmailLower();
+    const now = Date.now();
+    const list = accountStore.getAll().filter((a) => !a.disabled && a.health?.status !== 'banned');
+    const urgencyRank = (acc: StoredAccount): number => {
+      const low = acc.email.toLowerCase();
+      if (activeLower && low === activeLower) return 0;
+      const snap = this._usageCache.get(low);
+      if (!snap || !Array.isArray(snap.models) || snap.models.length === 0) return 1;
+      const updatedAt = typeof snap.updatedAt === 'number' && Number.isFinite(snap.updatedAt) ? snap.updatedAt : 0;
+      if (updatedAt <= 0 || now - updatedAt >= STALE_LOCAL_RESET_MAX_AGE_MS) return 1;
+      const hasExpiredReset = snap.models.some((m) => m.resetTime && Number.isFinite(Date.parse(m.resetTime)) && Date.parse(m.resetTime) <= now);
+      return hasExpiredReset ? 1 : 2;
+    };
+    return list.sort((a, b) => urgencyRank(a) - urgencyRank(b));
   }
   private _isTargetStale(): boolean {
     if (this._quotaRefreshScope() === 'manual') return false;

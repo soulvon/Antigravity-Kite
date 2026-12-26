@@ -1,9 +1,25 @@
+export type OAuthClientKey = 'antigravity_unified' | 'antigravity_gcp' | 'antigravity_personal';
+export type OAuthChannelChoice = 'unified' | 'gcp' | 'personal';
+
+export interface StoredChannelToken {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt?: string;
+  idToken?: string;
+  isGcpTos?: boolean;
+  verifiedAtHash?: string;
+  verifiedAt?: number;
+}
+
 export interface StoredAccount {
   email: string;
   accessToken: string;
   refreshToken?: string;
   expiresAt?: string;
   idToken?: string;
+  oauthClientKey?: OAuthClientKey;
+  isGcpTos?: boolean;
+  channelTokens?: Partial<Record<OAuthClientKey, StoredChannelToken>>;
   apiServerUrl?: string;
   name?: string;
   disabled?: boolean;

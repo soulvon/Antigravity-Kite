@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as accountStore from './accountStore';
 import { getAccountTimeline } from './accountTimeline';
 import { startDeclarationSuppressor, stopDeclarationSuppressor } from './declarationSuppressor';
+import { registerHostAppRoot } from './googleOAuth';
 import { logInfo } from './logger';
 import * as logPanel from './logPanelProvider';
 import { QuotaOrchestrator } from './quotaOrchestrator';
@@ -36,6 +37,7 @@ function migrateLegacyStatusBarStyle(context: vscode.ExtensionContext): void {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  registerHostAppRoot(vscode.env.appRoot);
   logInfo('activate.start', {
     version: context.extension.packageJSON.version, extensionId: context.extension.id,
     extensionPath: context.extensionPath, globalStorage: context.globalStorageUri.fsPath,
@@ -75,6 +77,7 @@ export function activate(context: vscode.ExtensionContext): void {
     isRefreshInFlight: () => orchestrator.isRefreshInFlight(),
     getUsageSnapshot: (email) => orchestrator.getUsage(email),
     getUsageError: (email) => orchestrator.getUsageError(email),
+    ingestUsageSnapshots: (snaps) => orchestrator.ingestExternalSnapshots(snaps),
     onQuotaRefreshMinutesChanged: () => orchestrator.applyRefreshInterval(),
     onPrivacyChanged: (enabled) => broadcastPrivacy(enabled, 'sidebar'),
     getTrackerSummary: () => tracker.getSummary(),
@@ -104,6 +107,7 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshAll: () => orchestrator.refreshAllInteractive().then(() => undefined),
       openSettings: () => sidebar.openSettingsUi(),
       openAppearanceSettings: () => sidebar.openSettingsUi('appearance'),
+      openUnifiedOAuth: () => sidebar.openUnifiedOAuthUi(),
       getPrivacy: () => context.globalState.get<boolean>('privacyMode', false),
       getUsageError: (e) => orchestrator.getUsageError(e),
       getLiveContext: () => liveContextMeter.getSnapshot(),

@@ -4,9 +4,10 @@ import * as fs from 'fs';
 import * as crypto from 'crypto';
 import * as accountStore from './accountStore';
 import { runOAuthUiFlow, copyActiveOAuthUrl, openActiveOAuthBrowser, submitActiveOAuthCallback, cancelActiveOAuthSession } from './oauthService';
+import { getAccountChannelBadge } from './googleOAuth';
 import { previewLocalAccount, confirmImport, cancelImport } from './localReader';
 import * as importService from './importService';
-import { WebviewMessage, UsageSnapshot } from './types';
+import { OAuthChannelChoice, WebviewMessage, UsageSnapshot } from './types';
 import type { SwitchOutcome } from './switchOrchestrator';
 import type { TokenLedgerSummary } from './tokenLedger';
 import type { StatsSummary } from './usageTracker';
@@ -25,6 +26,7 @@ export interface SidebarActionHandlers {
   isRefreshInFlight: () => boolean;
   getUsageSnapshot: (email: string) => UsageSnapshot | undefined;
   getUsageError: (email: string) => string | undefined;
+  ingestUsageSnapshots?: (snapshots: Record<string, UsageSnapshot>) => Promise<number>;
   onQuotaRefreshMinutesChanged: () => void;
   onPrivacyChanged: (enabled: boolean) => void;
   getTrackerSummary?: () => StatsSummary | null;
@@ -165,7 +167,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
     const accounts = accountStore.getAll().map((a) => {
       const usage = this._handlers.getUsageSnapshot?.(a.email);
       const _usageError = this._handlers.getUsageError?.(a.email) ?? usage?.loadError;
-      return { ...a, usage, _usageError };
+      const _channelBadge = getAccountChannelBadge(a);
+      const { channelTokens: _omitChannels, ...safe } = a;
+      return { ...safe, usage, _usageError, _channelBadge };
     });
     const currentEmail = this._context.globalState.get<string>('currentEmail') || '';
     const res = this._view?.webview.postMessage({ type: 'accounts', accounts, currentEmail, privacyMode: this._context.globalState.get<boolean>('privacyMode', false), perAccountTokens: this._cachedPerAccountTokens });
@@ -189,6 +193,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
   public openSettingsUi(section?: string): void {
     void vscode.commands.executeCommand('antigravityKite.sidebar.focus');
     this._post({ type: 'openSettings', section: section || '' }, true);
+  }
+
+  public openUnifiedOAuthUi(): void {
+    void vscode.commands.executeCommand('antigravityKite.sidebar.focus');
+    void runOAuthUiFlow({
+      openBrowser: false, copyUrl: false, channel: 'unified',
+      post: (m) => this._post(m as { type: string; [key: string]: unknown }, true),
+      notify: (st, text) => notifyUi(st, text),
+      onAccount: (account) => this._commitNewAccount(account, t('accountAdded', account.email), t('loginFailed', 'Failed to persist account')),
+    });
   }
 
   private _pushSettings(): void {
@@ -281,6 +295,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
     this._send({ type: 'importStatus', status: 'loading', source, fromModal });
     try {
       const res = await runner();
+      if (res.importedSnapshots) await this._handlers.ingestUsageSnapshots?.(res.importedSnapshots);
       this._pushAccounts();
       this._send({ type: 'importStatus', status: 'success', source, fromModal, imported: res.imported, added: res.added, updated: res.updated, skipped: res.skipped, duplicateInInput: res.duplicateInInput, missingEmailCount: res.missingEmailCount, unmatchedCount: res.unmatchedCount });
     } catch (err) {
@@ -302,10 +317,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
       }
       const prevLabel = prevTier ? displayTierLabel(prevTier) : '';
       const nextLabel = snap.tierId ? displayTierLabel(snap.tierId) : '';
+      this._pushAccounts();
       if (prevLabel && nextLabel && prevLabel !== nextLabel) {
         this._toast('info', t('refreshTierChanged', email, prevLabel, nextLabel));
       } else if (snap.loadError) {
         this._toast('warning', t('refreshOnePartial', email, snap.loadError));
+      } else {
+        this._toast('success', t('refreshOneSuccess', email, nextLabel || t('ui.unknown'), snap.minRemainingPercent));
       }
     } finally { this._send({ type: 'refreshDone', scope: 'one', email }); }
   }
@@ -324,9 +342,17 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
   }
 
   private async _commitNewAccount(account: import('./types').StoredAccount, okMsg: string, failMsg: string): Promise<void> {
+    const prevBadge = (() => {
+      const existing = accountStore.getByEmail(account.email);
+      return existing ? getAccountChannelBadge(existing) : null;
+    })();
     if (!accountStore.add(account)) { notifyUi('error', failMsg); return; }
+    const saved = accountStore.getByEmail(account.email);
+    const mergedToDual = prevBadge === 'personal' && saved && getAccountChannelBadge(saved) === 'dual';
     await this._context.globalState.update('currentEmail', account.email);
-    this._pushAccounts(); notifyUi('success', okMsg); void this._refreshUsage(account.email);
+    this._pushAccounts();
+    notifyUi('success', mergedToDual ? t('accountUpgradedDual', account.email) : okMsg);
+    void this._refreshUsage(account.email);
   }
 
   private async _handleMessage(msg: WebviewMessage): Promise<void> {
@@ -336,13 +362,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider, UiPresenter,
 
     try {
     switch (msgType) {
-      case 'oauthLogin':
+      case 'oauthLogin': {
+        const rawCh = typeof msg.channel === 'string' ? msg.channel : '';
+        const channel: OAuthChannelChoice | undefined = rawCh === 'personal' || rawCh === 'gcp' || rawCh === 'unified' ? rawCh : undefined;
         void runOAuthUiFlow({
-          openBrowser: msg.openBrowser !== false, copyUrl: msg.copyUrl === true,
+          openBrowser: msg.openBrowser !== false, copyUrl: msg.copyUrl === true, channel,
           post: (m) => this._send(m), notify: (st, text) => notifyUi(st, text),
           onAccount: (account) => this._commitNewAccount(account, t('accountAdded', account.email), t('loginFailed', 'Failed to persist account')),
         });
         break;
+      }
       case 'oauthCopyUrl':
         if (await copyActiveOAuthUrl()) { this._send({ type: 'oauthUrlCopied' }); notifyUi('success', t('oauthUrlCopiedToast')); }
         else this._send({ type: 'oauthCallbackError', message: t('oauthSessionMissing') });

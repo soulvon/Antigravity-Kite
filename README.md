@@ -6,7 +6,7 @@
 
 **切号不重启 IDE · Claude / Gemini / Gemini 4 真实双窗配额流 · 安全声明自动确认 · 中英双语自适应**
 
-[![Version](https://img.shields.io/badge/version-1.5.10-blue?style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.6.0-blue?style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square)]()
 [![GitHub release](https://img.shields.io/github/v/release/soulvon/Antigravity-Kite?color=orange&style=flat-square)](https://github.com/soulvon/Antigravity-Kite/releases)
@@ -47,7 +47,7 @@ Antigravity Kite 是一款面向 **Antigravity IDE** 的多账号管理与无感
 
 ### 方式一：扩展面板安装（推荐）
 
-1. 下载最新版 `antigravity-kite-1.5.10.vsix`（[GitHub Releases](https://github.com/soulvon/Antigravity-Kite/releases/latest)）；
+1. 下载最新版 `antigravity-kite-1.6.0.vsix`（[GitHub Releases](https://github.com/soulvon/Antigravity-Kite/releases/latest)）；
 2. 打开 **Antigravity IDE**；
 3. 进入左侧扩展面板（快捷键 `Ctrl+Shift+X` / macOS `Cmd+Shift+X`）；
 4. 点击面板右上角 `...` 菜单 ➔ 选择 **"从 VSIX 安装..." (Install from VSIX...)**；
@@ -56,7 +56,7 @@ Antigravity Kite 是一款面向 **Antigravity IDE** 的多账号管理与无感
 ### 方式二：命令行安装
 
 ```bash
-antigravity-ide --install-extension antigravity-kite-1.5.10.vsix --force
+antigravity-ide --install-extension antigravity-kite-1.6.0.vsix --force
 ```
 
 ---
@@ -102,7 +102,7 @@ antigravity-ide --install-extension antigravity-kite-1.5.10.vsix --force
 - **多窗口实时同步**：号池落盘共享文件，多窗口免重启实时跟随。
 
 ### 📥 5. 多通道导入
-- **Google OAuth 登录**：唤起浏览器一键授权入池；
+- **Google OAuth 双通道登录（适配 2.40+ Unified）**：默认走 Antigravity 2.40+ Unified 通道避免旧版约 1 小时续期掉线，支持旧版个人/企业 GCP 切换、同邮箱双通道自动合并、以及旧版账号切号前提醒与一键补授权；
 - **提取当前会话**：把 IDE 当前登录的账号直接收进号池；
 - **生态互通**：与 Cockpit Tools、Antigravity Manager 的号池数据互通，另支持 JSON 文件导入。
 

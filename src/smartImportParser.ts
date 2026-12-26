@@ -1,10 +1,35 @@
 /**
  * 智能账号文本 / JSON 解析器（纯函数，零 vscode 依赖，单遍零 split 字符表扫描）
+ * 支持双通道字段（oauthClientKey / oauth_client_key、isGcpTos / is_gcp_tos、channelTokens / channel_tokens）
  */
-export interface SmartImportAccount { email: string; name?: string; accessToken: string; refreshToken?: string; idToken?: string; expiresAt?: string; disabled?: boolean; }
+import type { OAuthClientKey, StoredChannelToken } from './types';
+import {
+  BUILTIN_GCP_CLIENT_KEY, BUILTIN_PERSONAL_CLIENT_KEY,
+  inferOAuthClientKeyFromIdToken, normalizeOAuthClientKey,
+} from './googleOAuth';
+
+export interface SmartImportAccount {
+  email: string;
+  name?: string;
+  accessToken: string;
+  refreshToken?: string;
+  idToken?: string;
+  expiresAt?: string;
+  disabled?: boolean;
+  oauthClientKey?: OAuthClientKey;
+  isGcpTos?: boolean;
+  projectId?: string;
+  channelTokens?: Partial<Record<OAuthClientKey, StoredChannelToken>>;
+}
 export interface SmartImportParseResult {
-  format: 'json' | 'text' | 'empty'; accounts: SmartImportAccount[];
-  matchedRecords: number; duplicateInInput: number; missingEmailCount: number; missingTokenCount: number; unmatchedCount: number; jsonSyntaxError?: string;
+  format: 'json' | 'text' | 'empty';
+  accounts: SmartImportAccount[];
+  matchedRecords: number;
+  duplicateInInput: number;
+  missingEmailCount: number;
+  missingTokenCount: number;
+  unmatchedCount: number;
+  jsonSyntaxError?: string;
 }
 
 // ASCII 字符分类表（1=emailLocal, 2=domain, 4=rtChar, 8=atChar, 16=alpha）
@@ -17,6 +42,7 @@ CHAR_FLAGS[45] = 1 | 2 | 4 | 8; CHAR_FLAGS[46] = 1 | 2 | 8; CHAR_FLAGS[95] = 1 |
 const EMAIL_EXACT_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
 const EXPIRY_KEYS = ['expiresAt', 'expires_at', 'expiry_timestamp', 'expiry'] as const;
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const boolOpt = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
 
 const MIN_VALID_TS_MS = 0;
 const MAX_VALID_TS_MS = 7_258_118_400_000; // 2200-01-01T00:00:00Z
@@ -44,6 +70,33 @@ function resolveExpiry(obj: Record<string, unknown>, nested?: Record<string, unk
   }
   const expIn = obj.expires_in ?? nested?.expires_in;
   return typeof expIn === 'number' && Number.isFinite(expIn) && expIn > 0 ? new Date(Date.now() + expIn * 1000).toISOString() : undefined;
+}
+
+export function parseChannelTokensMap(rawMap: unknown): Partial<Record<OAuthClientKey, StoredChannelToken>> | undefined {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return undefined;
+  const out: Partial<Record<OAuthClientKey, StoredChannelToken>> = {};
+  let hasAny = false;
+  for (const [rawKey, rawVal] of Object.entries(rawMap as Record<string, unknown>)) {
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+    const ch = rawVal as Record<string, unknown>;
+    const rt = str(ch.refresh_token) || str(ch.refreshToken) || str(ch.rt);
+    const at = str(ch.access_token) || str(ch.accessToken) || str(ch.at);
+    if (!rt) continue;
+    const isGcp = boolOpt(ch.isGcpTos) ?? boolOpt(ch.is_gcp_tos);
+    const normKey = normalizeOAuthClientKey(rawKey, isGcp);
+    if (!normKey) continue;
+    const idToken = str(ch.id_token) || str(ch.idToken) || undefined;
+    const expiresAt = resolveExpiry(ch);
+    out[normKey] = {
+      accessToken: at,
+      refreshToken: rt,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(idToken ? { idToken } : {}),
+      isGcpTos: isGcp === true || normKey === BUILTIN_GCP_CLIENT_KEY,
+    };
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
 }
 
 /** 零分配字符表扫描：从文本行中直取第一个合法邮箱（自动跳过密码中的 P@ssword） */
@@ -114,11 +167,24 @@ function mergeAccount(prev: SmartImportAccount, next: SmartImportAccount): Smart
   const idToken = next.idToken || (rtChanged ? undefined : prev.idToken);
   const expiresAt = next.expiresAt || (rtChanged ? undefined : prev.expiresAt);
   const disabled = next.disabled !== undefined ? next.disabled : prev.disabled;
+  const oauthClientKey = next.oauthClientKey || prev.oauthClientKey;
+  const isGcpTos = next.isGcpTos !== undefined ? next.isGcpTos : prev.isGcpTos;
+  const projectId = next.projectId || prev.projectId;
+  let channelTokens = prev.channelTokens || next.channelTokens ? { ...prev.channelTokens, ...next.channelTokens } : undefined;
+  if (prev.oauthClientKey && next.oauthClientKey && prev.oauthClientKey !== next.oauthClientKey && prev.refreshToken && next.refreshToken) {
+    channelTokens = channelTokens || {};
+    channelTokens[prev.oauthClientKey] = { accessToken: prev.accessToken, refreshToken: prev.refreshToken, ...(prev.expiresAt ? { expiresAt: prev.expiresAt } : {}), ...(prev.idToken ? { idToken: prev.idToken } : {}), isGcpTos: prev.isGcpTos === true };
+    channelTokens[next.oauthClientKey] = { accessToken: next.accessToken, refreshToken: next.refreshToken, ...(next.expiresAt ? { expiresAt: next.expiresAt } : {}), ...(next.idToken ? { idToken: next.idToken } : {}), isGcpTos: next.isGcpTos === true };
+  }
   return {
     email: prev.email, accessToken,
     ...(name ? { name } : {}), ...(refreshToken ? { refreshToken } : {}),
     ...(idToken ? { idToken } : {}), ...(expiresAt ? { expiresAt } : {}),
     ...(disabled !== undefined ? { disabled } : {}),
+    ...(oauthClientKey ? { oauthClientKey } : {}),
+    ...(isGcpTos !== undefined ? { isGcpTos } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(channelTokens ? { channelTokens } : {}),
   };
 }
 
@@ -145,6 +211,13 @@ function ingestRecord(st: CollectState, raw: unknown): boolean {
   if (!email) { st.unmatchedCount++; if (hasToken) st.missingEmailCount++; return hasToken; }
   if (!hasToken) { st.unmatchedCount++; st.missingTokenCount++; return true; }
 
+  const rawIsGcp = boolOpt(obj.isGcpTos) ?? boolOpt(obj.is_gcp_tos) ?? boolOpt(nested?.isGcpTos) ?? boolOpt(nested?.is_gcp_tos);
+  const rawClientKey = obj.oauthClientKey ?? obj.oauth_client_key ?? nested?.oauthClientKey ?? nested?.oauth_client_key;
+  const oauthClientKey = normalizeOAuthClientKey(rawClientKey, rawIsGcp) || inferOAuthClientKeyFromIdToken(idToken, rawIsGcp);
+  const isGcpTos = oauthClientKey === BUILTIN_GCP_CLIENT_KEY ? true : (oauthClientKey === BUILTIN_PERSONAL_CLIENT_KEY ? false : rawIsGcp);
+  const projectId = str(obj.projectId) || str(obj.project_id) || str(nested?.projectId) || str(nested?.project_id) || undefined;
+  const channelTokens = parseChannelTokensMap(obj.channelTokens ?? obj.channel_tokens ?? nested?.channelTokens ?? nested?.channel_tokens);
+
   const acc: SmartImportAccount = { email, accessToken };
   const name = str(obj.name), expiresAt = resolveExpiry(obj, nested);
   if (name) acc.name = name;
@@ -152,6 +225,10 @@ function ingestRecord(st: CollectState, raw: unknown): boolean {
   if (idToken) acc.idToken = idToken;
   if (expiresAt) acc.expiresAt = expiresAt;
   if (typeof obj.disabled === 'boolean') acc.disabled = obj.disabled;
+  if (oauthClientKey) acc.oauthClientKey = oauthClientKey;
+  if (isGcpTos !== undefined) acc.isGcpTos = isGcpTos;
+  if (projectId) acc.projectId = projectId;
+  if (channelTokens) acc.channelTokens = channelTokens;
   pushAccount(st, acc);
   return true;
 }

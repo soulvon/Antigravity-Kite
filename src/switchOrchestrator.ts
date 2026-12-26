@@ -1,4 +1,4 @@
-/** 切号与 Remote SSH 认证同步编排器 */
+/** 切号与 Remote SSH 认证同步编排器（支持双通道凭据与 2.40+ Unified 槽位同步） */
 import * as path from 'path';
 import * as vscode from 'vscode';
 import * as accountStore from './accountStore';
@@ -8,20 +8,25 @@ import { encryptSecret } from './accountCrypto';
 import { ensureCdpGate } from './cdpGate';
 import { pokeGuard } from './declarationSuppressor';
 import { readActiveAccount, syncGeminiLocalCreds, writeAgyActiveAccount } from './geminiFiles';
+import { getAccountChannelBadge, isUnifiedClientKey } from './googleOAuth';
 import { t } from './i18n';
 import * as ideRuntime from './ideRuntime';
 import { resolveIdeStateDbPathFromUserData, switchIdeStateIdentity } from './ideStateDb';
+import { discoverAliveHubDaemons } from './liveContextMeter';
 import { logError, logInfo, logWarn } from './logger';
 import {
   applyRemoteAuthRefresh, isRemoteAuthSyncEnabled, isSupportedRemoteSession,
   RemoteSyncResult, RemoteTokenPreviousState, resolveRemoteAuthority, resolveRemoteHomeDir, syncCredentialToRemote,
 } from './remoteAuthSync';
-import { prepareSwitchToken, pushLiveIdentityUpdate, seamlessSwitch } from './seamlessSwitcher';
+import { PreparedSwitchToken, prepareSwitchToken, pushLiveIdentityUpdate, seamlessSwitch } from './seamlessSwitcher';
 import { getSharedStorageDir } from './storage';
 import { notifyUi } from './uiChannel';
 import { describeError } from './usageService';
 import { UsageTracker } from './usageTracker';
-import { buildIdeCredentialBlob, IdeCredential, readIdeCredential, swapIdeCredential } from './winCredential';
+import {
+  buildIdeCredentialBlob, hasUnifiedSessionMarker, IdeCredential, IDE_UNIFIED_CRED_TARGET,
+  readIdeCredential, swapIdeCredential, syncUnifiedIdeCredential,
+} from './winCredential';
 
 const REMOTE_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 let switchInFlight = false;
@@ -38,6 +43,16 @@ export interface SwitchAccountDeps {
   onLogPanelUpdate: () => void;
 }
 
+function isLocalLsUnifiedVersion(): boolean {
+  try {
+    for (const hub of discoverAliveHubDaemons()) {
+      const m = /^(\d+)\.(\d+)/.exec((hub.lsVersion || '').trim());
+      if (m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 40))) return true;
+    }
+  } catch {}
+  return false;
+}
+
 export function disposeSwitchOrchestrator(): void {
   for (const timer of pendingRemoteRefreshTimers) clearTimeout(timer);
   pendingRemoteRefreshTimers.clear();
@@ -46,7 +61,8 @@ export function disposeSwitchOrchestrator(): void {
 async function resolveLocalCredentialForRemoteSync(context: vscode.ExtensionContext): Promise<IdeCredential | null> {
   let writerId = '', authMethod = 'consumer', candidateEmail = '';
   if (process.platform === 'win32') {
-    const localCred = await readIdeCredential();
+    const unifiedCred = hasUnifiedSessionMarker() ? await readIdeCredential(IDE_UNIFIED_CRED_TARGET) : null;
+    const localCred = (unifiedCred && unifiedCred.ok && unifiedCred.parsed?.id_token_email) ? unifiedCred : await readIdeCredential();
     if (localCred.ok && localCred.parsed?.id_token_email) {
       const p = localCred.parsed;
       writerId = p.writer_id || ''; authMethod = p.auth_method || 'consumer'; candidateEmail = p.id_token_email;
@@ -58,11 +74,12 @@ async function resolveLocalCredentialForRemoteSync(context: vscode.ExtensionCont
   candidateEmail = candidateEmail || context.globalState.get<string>('currentEmail') || readActiveAccount();
   const account = candidateEmail ? accountStore.getByEmail(candidateEmail) : undefined;
   if (!account) return null;
-  const prepared = await prepareSwitchToken(account);
+  const prepared = await prepareSwitchToken(account, 'unified');
   if (!prepared.ok) { logWarn('remote.sync.prepare-local-fail', { email: account.email, error: prepared.message }); return null; }
   const expiryMs = prepared.token.expiryDateSeconds > Math.floor(Date.now() / 1000) ? prepared.token.expiryDateSeconds * 1000 : Date.now() + 3600_000;
   return buildIdeCredentialBlob({
-    email: account.email, accessToken: prepared.token.accessToken, refreshToken: prepared.token.refreshToken, expiryMs, authMethod, writerId,
+    email: account.email, accessToken: prepared.token.accessToken, refreshToken: prepared.token.refreshToken,
+    expiryMs, authMethod, writerId, idToken: prepared.token.idToken,
   }).parsed;
 }
 
@@ -126,24 +143,63 @@ export async function switchAccount(context: vscode.ExtensionContext, email: str
     logInfo('switch.gate', { result: gate });
     if (gate === 'relaunching') { deps.postMessage({ type: 'switchResult', ok: false }); return { ok: false, email: account.email, cancelled: true }; }
 
-    const [prepared, , preReadCred] = await Promise.all([
+    const isDualChannel = getAccountChannelBadge(account) === 'dual';
+    const primaryIsUnified = isUnifiedClientKey(account.oauthClientKey);
+    const [prepared, , preReadCred, preReadUnifiedCred, preparedPeerOpt] = await Promise.all([
       prepareSwitchToken(account),
       ideRuntime.prepareAgyReload(),
       process.platform === 'win32' ? readIdeCredential() : Promise.resolve(undefined),
+      process.platform === 'win32' ? readIdeCredential(IDE_UNIFIED_CRED_TARGET) : Promise.resolve(undefined),
+      isDualChannel ? prepareSwitchToken(account, primaryIsUnified ? 'legacy' : 'unified') : Promise.resolve(null),
     ]);
     if (!prepared.ok) {
       logWarn('switch.token.fail', { email: account.email, message: prepared.message });
       return abort(t('switchCancelled', prepared.message));
     }
 
-    const tok = prepared.token;
-    logInfo('switch.token', { source: tok.refreshed ? 'refreshed' : 'kite-cache', prepareOk: true });
+    // 双通道个人号：IDE 宿主（main.js DKe）优先用 legacy 1071 通道，Unified 槽位用 884 通道，两端均无 1h 续期掉线
+    let tok: PreparedSwitchToken = prepared.token;
+    let unifiedTok: PreparedSwitchToken = prepared.token;
+    if (isDualChannel && preparedPeerOpt) {
+      if (preparedPeerOpt.ok) {
+        if (isUnifiedClientKey(prepared.token.oauthClientKey) && !isUnifiedClientKey(preparedPeerOpt.token.oauthClientKey)) {
+          tok = preparedPeerOpt.token;
+          unifiedTok = prepared.token;
+        } else if (!isUnifiedClientKey(prepared.token.oauthClientKey) && isUnifiedClientKey(preparedPeerOpt.token.oauthClientKey)) {
+          tok = prepared.token;
+          unifiedTok = preparedPeerOpt.token;
+        }
+      } else {
+        logWarn('switch.token.peerFail', { email: account.email, message: preparedPeerOpt.message });
+      }
+    }
+    const isUnifiedEnv = Boolean(preReadUnifiedCred?.ok || hasUnifiedSessionMarker() || isLocalLsUnifiedVersion());
+    // 2.40+ 环境下 Go 后端（agy.exe / language_server.exe）同时读取 gemini:antigravity 与 gemini:antigravity-unified 并用 884 续期，双槽统一写 unifiedTok
+    const classicCredTok = isUnifiedEnv ? unifiedTok : tok;
+    logInfo('switch.token', {
+      source: tok.refreshed ? 'refreshed' : 'kite-cache',
+      prepareOk: true,
+      ideClientKey: tok.oauthClientKey,
+      classicCredClientKey: classicCredTok.oauthClientKey,
+      unifiedClientKey: unifiedTok.oauthClientKey,
+      dualChannel: isDualChannel,
+      isUnifiedEnv,
+    });
     const expiryMs = tok.expiryDateSeconds > Math.floor(Date.now() / 1000) ? tok.expiryDateSeconds * 1000 : Date.now() + 3600000;
+    const unifiedExpiryMs = unifiedTok.expiryDateSeconds > Math.floor(Date.now() / 1000) ? unifiedTok.expiryDateSeconds * 1000 : Date.now() + 3600000;
+    const classicCredExpiryMs = classicCredTok.expiryDateSeconds > Math.floor(Date.now() / 1000) ? classicCredTok.expiryDateSeconds * 1000 : Date.now() + 3600000;
     const targetCred = buildIdeCredentialBlob({
-      email: account.email, accessToken: tok.accessToken, refreshToken: tok.refreshToken, expiryMs,
-      authMethod: preReadCred?.parsed?.auth_method, writerId: preReadCred?.parsed?.writer_id,
+      email: account.email, accessToken: classicCredTok.accessToken, refreshToken: classicCredTok.refreshToken, expiryMs: classicCredExpiryMs,
+      authMethod: preReadCred?.parsed?.auth_method, writerId: preReadCred?.parsed?.writer_id, idToken: classicCredTok.idToken,
+    });
+    const remoteCred = buildIdeCredentialBlob({
+      email: account.email, accessToken: unifiedTok.accessToken, refreshToken: unifiedTok.refreshToken, expiryMs: unifiedExpiryMs,
+      authMethod: preReadUnifiedCred?.parsed?.auth_method || preReadCred?.parsed?.auth_method,
+      writerId: preReadUnifiedCred?.parsed?.writer_id || preReadCred?.parsed?.writer_id,
+      idToken: unifiedTok.idToken,
     });
 
+    let unifiedSyncWarn = '';
     if (process.platform === 'win32') {
       logInfo('switch.cred.build', { email: account.email, expiryMs });
       const cw = await swapIdeCredential(targetCred.blobBase64, 'antigravity', undefined, preReadCred);
@@ -166,27 +222,47 @@ export async function switchAccount(context: vscode.ExtensionContext, email: str
       } else {
         logWarn('switch.cred.backup.unavailable', { reason: 'previous blob missing' });
       }
+
+      const unifiedSync = await syncUnifiedIdeCredential({
+        email: account.email,
+        accessToken: unifiedTok.accessToken,
+        refreshToken: unifiedTok.refreshToken,
+        expiryMs: unifiedExpiryMs,
+        idToken: unifiedTok.idToken,
+        authMethod: preReadUnifiedCred?.parsed?.auth_method || preReadCred?.parsed?.auth_method,
+        writerId: preReadUnifiedCred?.parsed?.writer_id || preReadCred?.parsed?.writer_id,
+      }, { preRead: preReadUnifiedCred });
+      logInfo('switch.hot.credUnified', unifiedSync);
+      if (!unifiedSync.ok && unifiedSync.error) {
+        unifiedSyncWarn = t('switchUnifiedCredFail', unifiedSync.error);
+      } else if (!isUnifiedClientKey(unifiedTok.oauthClientKey) && (unifiedSync.written || hasUnifiedSessionMarker() || isLocalLsUnifiedVersion())) {
+        unifiedSyncWarn = t('switchLegacyUnifiedWarn');
+      }
     } else {
       logInfo('switch.hot.cred.skip', { platform: process.platform });
+      if (!isUnifiedClientKey(unifiedTok.oauthClientKey) && (hasUnifiedSessionMarker() || isLocalLsUnifiedVersion())) {
+        unifiedSyncWarn = t('switchLegacyUnifiedWarn');
+      }
     }
 
     const userDataDir = path.resolve(context.globalStorageUri.fsPath, '..', '..', '..');
     const dbRes = switchIdeStateIdentity(account.email, {
-      accessToken: tok.accessToken, refreshToken: tok.refreshToken, expiryDateSeconds: tok.expiryDateSeconds, isGcpTos: false, idToken: tok.idToken,
+      accessToken: tok.accessToken, refreshToken: tok.refreshToken, expiryDateSeconds: tok.expiryDateSeconds,
+      isGcpTos: Boolean(tok.isGcpTos), idToken: tok.idToken, projectId: account.projectId,
     }, { dbPath: resolveIdeStateDbPathFromUserData(userDataDir) });
     logInfo('switch.hot.db', { dbWritten: dbRes.dbWritten, error: dbRes.error });
 
     const agyPtr = writeAgyActiveAccount(account.email);
     const geminiLocal = vscode.workspace.getConfiguration('antigravityKite').get<boolean>('switch.syncGeminiFiles', true)
-      ? syncGeminiLocalCreds({ email: account.email, accessToken: tok.accessToken, refreshToken: tok.refreshToken, expiryMs })
+      ? syncGeminiLocalCreds({ email: account.email, accessToken: unifiedTok.accessToken, refreshToken: unifiedTok.refreshToken, expiryMs: unifiedExpiryMs })
       : { ok: true, error: 'skipped (setting off)' };
     logInfo('switch.hot.files', { agyPtr: agyPtr.ok, gemini: geminiLocal.ok, error: agyPtr.error || geminiLocal.error });
 
     const shouldSyncRemote = isSupportedRemoteSession() && isRemoteAuthSyncEnabled();
     const [hot, agyReload, remoteSync] = await Promise.all([
-      seamlessSwitch(account, prepared.token),
+      seamlessSwitch(account, tok),
       ideRuntime.killAgyEngine(),
-      shouldSyncRemote ? syncCredentialForRemoteSession(context, targetCred.parsed, true) : Promise.resolve(null),
+      shouldSyncRemote ? syncCredentialForRemoteSession(context, remoteCred.parsed, true) : Promise.resolve(null),
     ]);
     logInfo('switch.hot.session', { success: hot.success, message: hot.message });
     logInfo('switch.hot.agyReload', { killed: agyReload.killed, agyWasRunning: agyReload.agyWasRunning, remoteSkipped: agyReload.remoteSkipped, error: agyReload.error });
@@ -211,6 +287,7 @@ export async function switchAccount(context: vscode.ExtensionContext, email: str
     const notes: string[] = [];
     let degraded = false;
     let pendingRemoteRefresh: { previousState?: RemoteTokenPreviousState; email: string; authority: string } | null = null;
+    if (unifiedSyncWarn) { notes.push(unifiedSyncWarn); degraded = true; }
     if (!dbRes.dbWritten) { logWarn('switch.hot.db.fail', { email: account.email, error: dbRes.error }); notes.push(t('switchDbFail', dbRes.error || t('ui.unknown'))); degraded = true; }
     if (!agyPtr.ok) { notes.push(t('switchAgyPtrFail', agyPtr.error || '')); degraded = true; }
     if (!geminiLocal.ok && geminiLocal.error) { notes.push(t('switchGeminiFail', geminiLocal.error)); degraded = true; }

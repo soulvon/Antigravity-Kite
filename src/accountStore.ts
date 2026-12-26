@@ -1,17 +1,24 @@
 /**
  * 账号池持久化存储（运行期零 vscode 依赖）
  * - O(1) 邮箱索引 + Copy-on-Write 单账号密文/JSON 碎片缓存 + 高精度磁盘签名免重读快路径
- * - 跨窗口/跨进程文件锁、AES-256-GCM 静态加密、平滑明文迁移、防损坏抹空熔断
+ * - 跨窗口/跨进程文件锁、AES-256-GCM 静态加密（含双通道 channelTokens）、平滑明文迁移、防损坏抹空熔断
  */
 import * as fs from 'fs';
 import * as path from 'path';
 import type * as vscode from 'vscode';
-import { StoredAccount } from './types';
+import { OAuthClientKey, StoredAccount, StoredChannelToken } from './types';
 import { migrateDataIfNeeded, getSharedStorageDir } from './storage';
 import { logInfo, logWarn, logError } from './logger';
 import { normalizeAccountTags, removeTagFromAccounts, sanitizeStoredAccounts } from './tagSanitizer';
 import { atomicWriteFileSync, readJsonFileSafe, withFileLockSync } from './atomicFile';
-import { ENC_PREFIX, decryptAccountFromDisk, encryptWithKey, resolveMasterKey } from './accountCrypto';
+import {
+  ENC_PREFIX, accountHasEncryptedSecret, decryptAccountFromDisk,
+  encryptChannelTokensWithKey, encryptWithKey, resolveMasterKey,
+} from './accountCrypto';
+import {
+  BUILTIN_GCP_CLIENT_KEY, BUILTIN_PERSONAL_CLIENT_KEY, BUILTIN_UNIFIED_CLIENT_KEY,
+  normalizeOAuthClientKey, resolveAccountPrimaryClientKey,
+} from './googleOAuth';
 
 interface EncMemo { ref: StoredAccount | null; at: string; rt: string; id: string; encAt: string; encRt: string; encId: string; json: string; }
 
@@ -28,12 +35,113 @@ function readDiskSig(filePath: string): string {
   catch (e) { return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : ''; }
 }
 
+function cloneChannelTokens(channels?: StoredAccount['channelTokens']): StoredAccount['channelTokens'] {
+  if (!channels || typeof channels !== 'object') return undefined;
+  const out: Partial<Record<OAuthClientKey, StoredChannelToken>> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(channels)) {
+    const norm = normalizeOAuthClientKey(k, v?.isGcpTos);
+    if (!norm || !v || typeof v !== 'object') continue;
+    out[norm] = { ...v };
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
 function cloneAccount(acc: StoredAccount): StoredAccount {
   const out: StoredAccount = { ...acc };
   if (acc.tags) out.tags = acc.tags.slice();
   if (acc.importMeta) out.importMeta = { ...acc.importMeta };
   if (acc.health) out.health = { ...acc.health };
+  if (acc.channelTokens) out.channelTokens = cloneChannelTokens(acc.channelTokens);
   return out;
+}
+
+function snapshotPrimaryAsChannel(acc: StoredAccount): { key: OAuthClientKey; token: StoredChannelToken } | null {
+  if (!acc.refreshToken) return null;
+  const key = resolveAccountPrimaryClientKey(acc) || BUILTIN_PERSONAL_CLIENT_KEY;
+  return {
+    key,
+    token: {
+      accessToken: acc.accessToken || '',
+      refreshToken: acc.refreshToken,
+      ...(acc.expiresAt ? { expiresAt: acc.expiresAt } : {}),
+      ...(acc.idToken ? { idToken: acc.idToken } : {}),
+      isGcpTos: acc.isGcpTos === true || key === BUILTIN_GCP_CLIENT_KEY,
+      ...(acc.verifiedAtHash ? { verifiedAtHash: acc.verifiedAtHash } : {}),
+      ...(acc.verifiedAt ? { verifiedAt: acc.verifiedAt } : {}),
+    },
+  };
+}
+
+/** 合并同邮箱的多通道授权凭据：不同通道自动并存入 channelTokens，绝不互相覆盖丢失 */
+function mergeAccountChannels(existing: StoredAccount, incoming: StoredAccount): void {
+  const existingKey = resolveAccountPrimaryClientKey(existing);
+  const incomingKey = resolveAccountPrimaryClientKey(incoming);
+  const mergedMap: Partial<Record<OAuthClientKey, StoredChannelToken>> = {};
+
+  const put = (key: OAuthClientKey, tok?: StoredChannelToken) => {
+    if (!tok || !tok.refreshToken) return;
+    const prev = mergedMap[key];
+    if (!prev || prev.refreshToken !== tok.refreshToken || tok.accessToken) {
+      mergedMap[key] = { ...prev, ...tok };
+    }
+  };
+
+  if (existing.channelTokens) {
+    for (const [k, v] of Object.entries(existing.channelTokens)) {
+      const nk = normalizeOAuthClientKey(k, v?.isGcpTos);
+      if (nk && v) put(nk, v);
+    }
+  }
+  const exSnap = snapshotPrimaryAsChannel(existing);
+  if (exSnap) put(exSnap.key, exSnap.token);
+
+  if (incoming.channelTokens) {
+    for (const [k, v] of Object.entries(incoming.channelTokens)) {
+      const nk = normalizeOAuthClientKey(k, v?.isGcpTos);
+      if (nk && v) put(nk, v);
+    }
+  }
+  const incSnap = snapshotPrimaryAsChannel(incoming);
+  if (incSnap) put(incSnap.key, incSnap.token);
+
+  const distinctKeys = Object.keys(mergedMap) as OAuthClientKey[];
+  const hasMultipleChannels = distinctKeys.length > 1 || Boolean(existing.channelTokens || incoming.channelTokens);
+  if (hasMultipleChannels && distinctKeys.length > 0) {
+    existing.channelTokens = mergedMap;
+  }
+
+  // 主槽位选择：若本次传入了新版 Unified/GCP 授权，升级为主槽位；若原本已是 Unified 且本次补旧版 personal，主槽位仍保留 Unified（旧版保存在 channelTokens）
+  const keepExistingUnifiedPrimary = existingKey === BUILTIN_UNIFIED_CLIENT_KEY
+    && incomingKey === BUILTIN_PERSONAL_CLIENT_KEY
+    && Boolean(existing.refreshToken);
+
+  if (!keepExistingUnifiedPrimary) {
+    const rtChanged = Boolean(incoming.refreshToken && incoming.refreshToken !== existing.refreshToken);
+    const prevAT = existing.accessToken;
+    if (incoming.accessToken) existing.accessToken = incoming.accessToken;
+    else if (rtChanged) { existing.accessToken = ''; delete existing.expiresAt; }
+    if (incoming.refreshToken) existing.refreshToken = incoming.refreshToken;
+    if (incoming.expiresAt) existing.expiresAt = incoming.expiresAt;
+    if (incoming.idToken) existing.idToken = incoming.idToken;
+    if (incomingKey) {
+      existing.oauthClientKey = incomingKey;
+      existing.isGcpTos = incoming.isGcpTos === true || incomingKey === BUILTIN_GCP_CLIENT_KEY;
+    } else if (incoming.isGcpTos !== undefined) {
+      existing.isGcpTos = incoming.isGcpTos;
+    }
+    const atChanged = Boolean(incoming.accessToken && incoming.accessToken !== prevAT);
+    if (atChanged || rtChanged) {
+      if (atChanged && incoming.verifiedAtHash && incoming.verifiedAt) {
+        existing.verifiedAtHash = incoming.verifiedAtHash;
+        existing.verifiedAt = incoming.verifiedAt;
+      } else {
+        delete existing.verifiedAtHash;
+        delete existing.verifiedAt;
+      }
+    }
+  }
 }
 
 function rebuildIndex(list: StoredAccount[]): void {
@@ -61,13 +169,11 @@ function decodeDiskList(rawList: unknown[], dir: string): { accounts: StoredAcco
     const item = rawList[i];
     if (!item || typeof item !== 'object') throw new Error('Invalid account record in accounts.json');
     const raw = item as StoredAccount;
-    const hasEnc = (typeof raw.accessToken === 'string' && raw.accessToken.startsWith(ENC_PREFIX))
-      || (typeof raw.refreshToken === 'string' && raw.refreshToken.startsWith(ENC_PREFIX))
-      || (typeof raw.idToken === 'string' && raw.idToken.startsWith(ENC_PREFIX));
+    const hasEnc = accountHasEncryptedSecret(raw);
     if (hasEnc && !key) key = resolveMasterKey(dir, false);
     const { account, wasPlaintext } = decryptAccountFromDisk(raw, dir, key);
     if (wasPlaintext) anyPlaintext = true;
-    else if (account.email && hasEnc) {
+    else if (account.email && hasEnc && !account.channelTokens) {
       nextMemo.set(account.email.toLowerCase(), {
         ref: null, at: account.accessToken || '', rt: account.refreshToken || '', id: account.idToken || '',
         encAt: raw.accessToken || '', encRt: raw.refreshToken || '', encId: raw.idToken || '', json: '',
@@ -101,6 +207,7 @@ function encryptAndWriteList(filePath: string, dir: string, list: StoredAccount[
     if (at) out.accessToken = encAt;
     if (rt) out.refreshToken = encRt;
     if (id) out.idToken = encId;
+    if (acc.channelTokens) out.channelTokens = encryptChannelTokensWithKey(acc.channelTokens, key);
     const json = JSON.stringify(out);
     parts[i] = json;
     if (lk) nextMemo.set(lk, { ref: acc, at, rt, id, encAt, encRt, encId, json });
@@ -236,8 +343,15 @@ export function add(account: StoredAccount): boolean {
     const lower = incoming.email.toLowerCase(), idx = list.findIndex((a) => a.email.toLowerCase() === lower);
     if (idx >= 0) {
       const existing = cloneAccount(list[idx]), prevTags = existing.tags, prevHealth = existing.health;
-      Object.assign(existing, incoming);
-      if (!hasExplicitTags && prevTags?.length) existing.tags = prevTags.slice();
+      mergeAccountChannels(existing, incoming);
+      if (incoming.name) existing.name = incoming.name;
+      if (incoming.projectId) existing.projectId = incoming.projectId;
+      if (incoming.apiServerUrl) existing.apiServerUrl = incoming.apiServerUrl;
+      if (incoming.importMeta) existing.importMeta = incoming.importMeta;
+      if (incoming.disabled !== undefined) existing.disabled = incoming.disabled;
+      if (incoming.health) existing.health = incoming.health;
+      if (hasExplicitTags) existing.tags = incoming.tags?.slice();
+      else if (prevTags?.length) existing.tags = prevTags.slice();
       if (!incoming.disabled && (incoming.accessToken || incoming.refreshToken) && !incoming.health && prevHealth?.status === 'auth_invalid') delete existing.health;
       normalizeAccountTags(existing, { stripLegacy: true });
       list[idx] = existing;
@@ -264,11 +378,29 @@ export function update(email: string, updates: Partial<StoredAccount>): boolean 
   if (Array.isArray(clean.tags)) clean.tags = clean.tags.slice();
   if (clean.health) clean.health = { ...clean.health };
   if (clean.importMeta) clean.importMeta = { ...clean.importMeta };
+  if (clean.channelTokens) clean.channelTokens = cloneChannelTokens(clean.channelTokens);
   const res = mutateAndSave((list) => {
     const idx = list.findIndex((a) => a.email.toLowerCase() === lower);
     if (idx < 0) return { changed: false, result: false };
     const next = cloneAccount(list[idx]);
     Object.assign(next, clean);
+    // 同步更新主通道在 channelTokens 中的镜像，防止双通道快照漂移
+    if (next.channelTokens && next.refreshToken) {
+      const pKey = resolveAccountPrimaryClientKey(next) || BUILTIN_PERSONAL_CLIENT_KEY;
+      const mirror = next.channelTokens[pKey];
+      if (mirror && (mirror.refreshToken === next.refreshToken || 'accessToken' in clean || 'refreshToken' in clean)) {
+        next.channelTokens[pKey] = {
+          ...mirror,
+          accessToken: next.accessToken || mirror.accessToken,
+          refreshToken: next.refreshToken,
+          ...(next.expiresAt ? { expiresAt: next.expiresAt } : {}),
+          ...(next.idToken ? { idToken: next.idToken } : {}),
+          isGcpTos: next.isGcpTos === true || pKey === BUILTIN_GCP_CLIENT_KEY,
+          ...(next.verifiedAtHash ? { verifiedAtHash: next.verifiedAtHash } : {}),
+          ...(next.verifiedAt ? { verifiedAt: next.verifiedAt } : {}),
+        };
+      }
+    }
     if ('tags' in clean || 'tag' in clean) normalizeAccountTags(next, { stripLegacy: false });
     list[idx] = next;
     return { changed: true, result: true };
@@ -276,8 +408,44 @@ export function update(email: string, updates: Partial<StoredAccount>): boolean 
   return res.ok ? res.result : false;
 }
 
+/** 更新账号某个特定通道槽位（若该槽位正是主槽位则一并同步顶层字段） */
+export function updateChannelToken(email: string, key: OAuthClientKey, patch: Partial<StoredChannelToken>): boolean {
+  const acc = getByEmail(email);
+  if (!acc) return false;
+  const pKey = resolveAccountPrimaryClientKey(acc) || BUILTIN_PERSONAL_CLIENT_KEY;
+  const channels = cloneChannelTokens(acc.channelTokens) || {};
+  const existingCh = channels[key] || (pKey === key && acc.refreshToken
+    ? { accessToken: acc.accessToken, refreshToken: acc.refreshToken, expiresAt: acc.expiresAt, idToken: acc.idToken, isGcpTos: acc.isGcpTos }
+    : undefined);
+  if (!existingCh) return false;
+  const merged: StoredChannelToken = { ...existingCh, ...patch };
+  channels[key] = merged;
+  const updates: Partial<StoredAccount> = { channelTokens: channels };
+  if (pKey === key || acc.refreshToken === merged.refreshToken) {
+    updates.accessToken = merged.accessToken;
+    updates.refreshToken = merged.refreshToken;
+    if (merged.expiresAt) updates.expiresAt = merged.expiresAt;
+    if (merged.idToken) updates.idToken = merged.idToken;
+    if (merged.verifiedAtHash) updates.verifiedAtHash = merged.verifiedAtHash;
+    if (merged.verifiedAt) updates.verifiedAt = merged.verifiedAt;
+    updates.oauthClientKey = key;
+  }
+  return update(email, updates);
+}
+
 function shouldOverwriteToken(existing: StoredAccount, incoming: StoredAccount): boolean {
-  if (!incoming.accessToken && !incoming.refreshToken) return false;
+  if (!incoming.accessToken && !incoming.refreshToken && !incoming.channelTokens) return false;
+  const exKey = resolveAccountPrimaryClientKey(existing);
+  const incKey = resolveAccountPrimaryClientKey(incoming);
+  if (incKey && exKey && incKey !== exKey) return true;
+  if (incoming.channelTokens) {
+    for (const [k, ch] of Object.entries(incoming.channelTokens)) {
+      const nk = normalizeOAuthClientKey(k, ch?.isGcpTos);
+      if (!nk || !ch?.refreshToken) continue;
+      const curCh = existing.channelTokens?.[nk];
+      if (!curCh || curCh.refreshToken !== ch.refreshToken || (ch.accessToken && ch.accessToken !== curCh.accessToken)) return true;
+    }
+  }
   const sameAT = (incoming.accessToken || '') === (existing.accessToken || '');
   const sameRT = (incoming.refreshToken || '') === (existing.refreshToken || '');
   const sameId = !incoming.idToken || incoming.idToken === existing.idToken;
@@ -307,23 +475,12 @@ export function upsertBatch(accounts: StoredAccount[], opts?: { overwriteTokens?
       const cur = list[idx];
       if (!overwrite || !shouldOverwriteToken(cur, inc)) { skipped++; continue; }
 
-      const ex = cloneAccount(cur), prevAT = ex.accessToken;
-      const rtChanged = Boolean(inc.refreshToken && inc.refreshToken !== ex.refreshToken);
-      if (inc.accessToken) ex.accessToken = inc.accessToken;
-      else if (rtChanged) { ex.accessToken = ''; delete ex.expiresAt; }
-      if (inc.refreshToken) ex.refreshToken = inc.refreshToken;
-      if (inc.expiresAt) ex.expiresAt = inc.expiresAt;
-      if (inc.idToken) ex.idToken = inc.idToken;
+      const ex = cloneAccount(cur), prevAT = ex.accessToken, prevRT = ex.refreshToken;
+      mergeAccountChannels(ex, inc);
       if (!ex.name && inc.name) ex.name = inc.name;
       if (!ex.projectId && inc.projectId) ex.projectId = inc.projectId;
       if (inc.importMeta) ex.importMeta = inc.importMeta;
-
-      const atChanged = Boolean(inc.accessToken && inc.accessToken !== prevAT);
-      if (atChanged || rtChanged) {
-        if (atChanged && inc.verifiedAtHash && inc.verifiedAt) { ex.verifiedAtHash = inc.verifiedAtHash; ex.verifiedAt = inc.verifiedAt; }
-        else { delete ex.verifiedAtHash; delete ex.verifiedAt; }
-        if (ex.health?.status === 'auth_invalid') delete ex.health;
-      }
+      if ((ex.accessToken !== prevAT || ex.refreshToken !== prevRT) && ex.health?.status === 'auth_invalid') delete ex.health;
       list[idx] = ex;
       updated++;
     }

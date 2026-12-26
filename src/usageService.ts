@@ -1,26 +1,47 @@
-/** 额度查询服务：活跃号优先本机 LS RPC，手动/回退走 Cloud Code 元数据接口 */
-import { StoredAccount, UsageSnapshot, AccountHealth, ModelQuota } from './types';
+/** 额度查询服务：活跃号优先本机 LS RPC，手动/回退走 Cloud Code 元数据接口（兼容 2.40+ Unified 消费轨道头） */
+import { OAuthClientKey, StoredAccount, UsageSnapshot, AccountHealth, ModelQuota } from './types';
 import * as accountStore from './accountStore';
 import { t } from './i18n';
 import * as httpClient from './httpClient';
 import { logWarn } from './logger';
-import { computeTokenFingerprint, refreshGoogleAccessToken } from './googleOAuth';
+import * as googleOAuth from './googleOAuth';
+import {
+  BUILTIN_PERSONAL_CLIENT_KEY, BUILTIN_UNIFIED_CLIENT_KEY, computeTokenFingerprint, isGcpEnterpriseAccount,
+  normalizeOAuthClientKey, RefreshTokenOutcome, resolveAccountPrimaryClientKey,
+} from './googleOAuth';
 import { DaemonHubInfo, daemonHubRpcPost, discoverAliveHubDaemons } from './liveContextMeter';
 
 export { computeTokenFingerprint } from './googleOAuth';
 
 const CLOUDCODE_DAILY_URL = 'https://daily-cloudcode-pa.googleapis.com', CLOUDCODE_PROD_URL = 'https://cloudcode-pa.googleapis.com';
-const HTTP_TIMEOUT_MS = 12000, LOCAL_LS_STATUS_TIMEOUT_MS = 3000, LOCAL_LS_QUOTA_TIMEOUT_MS = 5000, WEEKLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const HTTP_TIMEOUT_MS = 12000, CREDITS_TIMEOUT_MS = 5000, LOCAL_LS_STATUS_TIMEOUT_MS = 1500, LOCAL_LS_QUOTA_TIMEOUT_MS = 4000, WEEKLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const TIER_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_LOCAL_LS_HUB_PROBES = 16;
-const FALLBACK_IDE_VERSION = '2.35.2', GOOGLE_API_CLIENT_VERSION = '10.3.0', NODE_VERSION = '22.21.1', SUMMARY_CLIENT_ID = '1003475615';
+const FALLBACK_IDE_VERSION = '2.43.1', GOOGLE_API_CLIENT_VERSION = '10.3.0', NODE_VERSION = '22.21.1', SUMMARY_CLIENT_ID = '1003475615';
+const CONSUMER_PROJECT_ID = 'aicode-consumers';
+const CONSUMER_TRACK_HEADER = 'X-Aicode-Account-Track';
 
 interface CloudCodeQuotaResponse { models?: Record<string, { displayName?: string; model?: string; quotaInfo?: { remainingFraction?: number; resetTime?: string } }>; }
 interface AvailableCredit { creditType?: string; creditAmount?: string; minimumCreditAmountForUsage?: string; }
-interface LoadCodeAssistTier { id?: string; name?: string; availableCredits?: AvailableCredit[]; }
-interface LoadCodeAssistResponse { currentTier?: LoadCodeAssistTier; paidTier?: LoadCodeAssistTier; cloudaicompanionProject?: string | { id?: string }; }
+interface LoadCodeAssistTier { id?: string; name?: string; usesGcpTos?: boolean; isDefault?: boolean; availableCredits?: AvailableCredit[]; }
+interface LoadCodeAssistIneligibleTier { reasonCode?: string; }
+interface LoadCodeAssistResponse {
+  currentTier?: LoadCodeAssistTier;
+  paidTier?: LoadCodeAssistTier;
+  allowedTiers?: LoadCodeAssistTier[];
+  ineligibleTiers?: LoadCodeAssistIneligibleTier[];
+  isWorkspaceUser?: boolean;
+  cloudaicompanionProject?: string | { id?: string };
+}
 interface QuotaSummaryResponse { groups?: Array<{ displayName?: string; description?: string; buckets?: Array<{ bucketId?: string; displayName?: string; window?: string; resetTime?: string; remainingFraction?: number }> }>; }
-interface ProjectInfo { projectId?: string; tierId: string; availableAICredits?: number; loadError?: string; }
+interface ProjectInfo {
+  projectId?: string;
+  tierId: string;
+  availableAICredits?: number;
+  loadError?: string;
+  consumerTrack?: boolean;
+  creditsTask?: Promise<{ availableAICredits?: number; loadError?: string }>;
+}
 
 const PLATFORM_MAP: Record<string, string> = {
   'darwin/amd64': 'DARWIN_AMD64', 'darwin/arm64': 'DARWIN_ARM64',
@@ -47,42 +68,126 @@ function getCloudCodeMetadata(ideVersion = resolveClientIdeVersion()): Record<st
   };
 }
 
-export async function refreshAccessToken(refreshToken: string): Promise<{ accessToken: string; idToken?: string; expiresIn?: number } | null> {
-  const refreshed = await refreshGoogleAccessToken(refreshToken);
-  return refreshed ? { accessToken: refreshed.accessToken, idToken: refreshed.idToken, expiresIn: refreshed.expiresIn } : null;
+export async function refreshAccessToken(
+  refreshToken: string,
+  opts?: { clientKey?: OAuthClientKey; isGcpTos?: boolean },
+): Promise<{ accessToken: string; refreshToken?: string; idToken?: string; expiresIn?: number; oauthClientKey?: OAuthClientKey } | null> {
+  const refreshed = opts && (opts.clientKey || opts.isGcpTos !== undefined)
+    ? await googleOAuth.refreshGoogleAccessToken(refreshToken, { clientKey: opts.clientKey, isGcpTos: opts.isGcpTos })
+    : await googleOAuth.refreshGoogleAccessToken(refreshToken);
+  return refreshed
+    ? { accessToken: refreshed.accessToken, refreshToken: refreshed.refreshToken, idToken: refreshed.idToken, expiresIn: refreshed.expiresIn, oauthClientKey: refreshed.oauthClientKey }
+    : null;
 }
 
-const tokenRefreshInFlight = new Map<string, Promise<string | null>>();
+async function refreshSlotDetailed(slot: RefreshSlotCandidate): Promise<RefreshTokenOutcome> {
+  if ((googleOAuth.refreshGoogleAccessToken as { __kiteNative?: boolean }).__kiteNative) {
+    return googleOAuth.refreshGoogleAccessTokenDetailed(slot.refreshToken, { clientKey: slot.key, isGcpTos: slot.isGcpTos });
+  }
+  const simple = await googleOAuth.refreshGoogleAccessToken(slot.refreshToken, { clientKey: slot.key, isGcpTos: slot.isGcpTos });
+  return simple
+    ? { ok: true, accessToken: simple.accessToken, refreshToken: simple.refreshToken, idToken: simple.idToken, expiresIn: simple.expiresIn, oauthClientKey: simple.oauthClientKey, attempts: 1 }
+    : { ok: false, kind: 'auth_rejected', detail: 'token refresh failed', attempts: 1 };
+}
+
+const tokenRefreshInFlight = new Map<string, Promise<string>>();
+
+interface RefreshSlotCandidate {
+  key: OAuthClientKey;
+  refreshToken: string;
+  isGcpTos?: boolean;
+  isPrimary: boolean;
+}
+
+function collectQuotaRefreshSlots(account: StoredAccount): RefreshSlotCandidate[] {
+  const slots: RefreshSlotCandidate[] = [];
+  const seenRt = new Set<string>();
+  const primaryKey = resolveAccountPrimaryClientKey(account) || BUILTIN_PERSONAL_CLIENT_KEY;
+  if (account.refreshToken) {
+    slots.push({ key: primaryKey, refreshToken: account.refreshToken, isGcpTos: account.isGcpTos, isPrimary: true });
+    seenRt.add(account.refreshToken);
+  }
+  if (account.channelTokens) {
+    const entries = Object.entries(account.channelTokens)
+      .map(([rawKey, ch]) => ({ key: normalizeOAuthClientKey(rawKey, ch?.isGcpTos), ch }))
+      .filter((x): x is { key: OAuthClientKey; ch: NonNullable<typeof x.ch> } => Boolean(x.key && x.ch?.refreshToken && !seenRt.has(x.ch.refreshToken)));
+    // 备用通道优先尝试 2.40+ Unified 884
+    entries.sort((a, b) => (a.key === BUILTIN_UNIFIED_CLIENT_KEY ? -1 : b.key === BUILTIN_UNIFIED_CLIENT_KEY ? 1 : 0));
+    for (const { key, ch } of entries) {
+      seenRt.add(ch.refreshToken);
+      slots.push({ key, refreshToken: ch.refreshToken, isGcpTos: ch.isGcpTos, isPrimary: false });
+    }
+  }
+  return slots;
+}
 
 export async function ensureFreshToken(account: StoredAccount, minValidityMs = 60000, forceRefresh = false): Promise<string> {
   if (!forceRefresh && account.accessToken && account.expiresAt) {
     if (Date.now() < new Date(account.expiresAt).getTime() - minValidityMs) return account.accessToken;
   }
-  if (account.refreshToken) {
-    const key = account.email.toLowerCase();
+  const slots = collectQuotaRefreshSlots(account);
+  if (slots.length > 0) {
+    const key = `${account.email.toLowerCase()}:${forceRefresh ? 'force' : 'soft'}`;
     let pending = tokenRefreshInFlight.get(key);
     if (!pending) {
-      const refreshToken = account.refreshToken;
-      pending = (async () => {
-        const refreshed = await refreshAccessToken(refreshToken);
-        if (!refreshed) return null;
-        const now = Date.now();
-        const ttlSec = typeof refreshed.expiresIn === 'number' && Number.isFinite(refreshed.expiresIn) && refreshed.expiresIn > 0 ? refreshed.expiresIn : 3600;
-        const updates: Partial<StoredAccount> = {
-          accessToken: refreshed.accessToken,
-          expiresAt: new Date(now + ttlSec * 1000).toISOString(),
-          verifiedAtHash: computeTokenFingerprint(refreshed.accessToken),
-          verifiedAt: now,
-          ...(refreshed.idToken ? { idToken: refreshed.idToken } : {}),
-        };
-        Object.assign(account, updates);
-        accountStore.update(account.email, updates);
-        return refreshed.accessToken;
+      pending = (async (): Promise<string> => {
+        let lastNetworkErr = '';
+        let lastAuthErr = '';
+        let lastOtherErr = '';
+        for (const slot of slots) {
+          const res = await refreshSlotDetailed(slot);
+          if (res.ok) {
+            const now = Date.now();
+            const ttlSec = typeof res.expiresIn === 'number' && Number.isFinite(res.expiresIn) && res.expiresIn > 0 ? res.expiresIn : 3600;
+            const expiresAt = new Date(now + ttlSec * 1000).toISOString();
+            const verifiedAtHash = computeTokenFingerprint(res.accessToken);
+            const resolvedKey = res.oauthClientKey || slot.key;
+            if (slot.isPrimary) {
+              const updates: Partial<StoredAccount> = {
+                accessToken: res.accessToken,
+                expiresAt,
+                verifiedAtHash,
+                verifiedAt: now,
+                ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+                ...(res.idToken ? { idToken: res.idToken } : {}),
+                ...(resolvedKey && resolvedKey !== account.oauthClientKey ? { oauthClientKey: resolvedKey } : {}),
+              };
+              Object.assign(account, updates);
+              accountStore.update(account.email, updates);
+            } else {
+              logWarn('usage.token.channelFallbackOk', { email: account.email, primaryKey: slots[0]?.key, fallbackKey: resolvedKey });
+              accountStore.updateChannelToken(account.email, resolvedKey, {
+                accessToken: res.accessToken,
+                refreshToken: res.refreshToken || slot.refreshToken,
+                expiresAt,
+                ...(res.idToken ? { idToken: res.idToken } : {}),
+                verifiedAtHash,
+                verifiedAt: now,
+              });
+              account.accessToken = res.accessToken;
+            }
+            return res.accessToken;
+          }
+          if (res.kind === 'network') {
+            lastNetworkErr = res.detail || 'network error';
+            // 纯网络/代理故障无需对同一账号所有通道重复空等超时
+            break;
+          } else if (res.kind === 'invalid_grant' || res.kind === 'auth_rejected') {
+            lastAuthErr = res.detail || res.oauthError || res.kind;
+          } else {
+            lastOtherErr = res.detail || 'token refresh failed';
+          }
+        }
+        if (lastNetworkErr && !lastAuthErr) throw new Error(lastNetworkErr);
+        if (lastAuthErr) throw new Error(`AUTH_EXPIRED: ${lastAuthErr}`);
+        if (!forceRefresh && account.accessToken) return account.accessToken;
+        throw new Error(lastOtherErr ? `AUTH_EXPIRED: ${lastOtherErr}` : 'AUTH_EXPIRED: token refresh failed');
       })().finally(() => tokenRefreshInFlight.delete(key));
       tokenRefreshInFlight.set(key, pending);
     }
     const freshToken = await pending;
-    if (freshToken) { account.accessToken = freshToken; return freshToken; }
+    account.accessToken = freshToken;
+    return freshToken;
   }
   if (!account.accessToken) throw new Error('AUTH_EXPIRED: token refresh failed');
   return account.accessToken;
@@ -116,8 +221,6 @@ async function cloudCodeFetch<T>(
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     let shouldRetry = false;
     try {
-      // 走统一的 httpClient.httpRequest（Node https.request）+ 外层硬超时兜底，
-      // 避开 VS Code 扩展宿主 @vscode/proxy-agent createFetchPatch 无 AbortSignal 的 IPC 挂死风险
       const res = await new Promise<httpClient.HttpResponse>((resolve, reject) => {
         let settled = false;
         const hardTimer = setTimeout(() => {
@@ -166,12 +269,48 @@ async function cloudCodeFetch<T>(
 
 export const cloudCodePostForTest = cloudCodeFetch;
 
-function loadCodeAssistRequest<T>(body: object, accessToken: string, useProductionUrl = false): Promise<T> {
+function withConsumerTrackHeader(headers: Record<string, string>, enabled: boolean): Record<string, string> {
+  return enabled ? { ...headers, [CONSUMER_TRACK_HEADER]: 'consumer' } : headers;
+}
+
+function shouldUseConsumerTrack(account: StoredAccount, existingTierId?: string): boolean {
+  if (isGcpEnterpriseAccount(account)) return false;
+  if (account.projectId === CONSUMER_PROJECT_ID) return true;
+  if (resolveAccountPrimaryClientKey(account) === BUILTIN_UNIFIED_CLIENT_KEY) return true;
+  if (account.channelTokens?.antigravity_unified?.refreshToken) return true;
+  if (typeof existingTierId === 'string' && existingTierId.toLowerCase().startsWith('ws-')) return true;
+  return false;
+}
+
+function extractProjectIdFromLoadResponse(data: LoadCodeAssistResponse): string | undefined {
+  const proj = data.cloudaicompanionProject;
+  return typeof proj === 'string' && proj.trim()
+    ? proj.trim()
+    : (proj && typeof proj === 'object' && typeof proj.id === 'string' && proj.id.trim() ? proj.id.trim() : undefined);
+}
+
+function shouldRetryLoadProjectWithConsumerTrack(data: LoadCodeAssistResponse): boolean {
+  if (extractProjectIdFromLoadResponse(data)) return false;
+  const ineligible = Array.isArray(data.ineligibleTiers) ? data.ineligibleTiers : [];
+  if (ineligible.some((t) => t?.reasonCode === 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT')) return true;
+  const hasActiveTier = Boolean(data.paidTier?.id || data.currentTier?.id);
+  const allowed = Array.isArray(data.allowedTiers) ? data.allowedTiers : [];
+  return !hasActiveTier && allowed.length > 0 && allowed.every((t) => t?.usesGcpTos === true);
+}
+
+function isSubscriptionTrackMismatchError(reason: string): boolean {
+  if (TOS_BAN_PATTERN.test(reason) || VALIDATION_CHALLENGE_PATTERN.test(reason)) return false;
+  return /\bHTTP 403\b/i.test(reason) && /\bSUBSCRIPTION_REQUIRED\b/i.test(reason);
+}
+
+function loadCodeAssistRequest<T>(
+  body: object, accessToken: string, useProductionUrl = false, consumerTrack = false, fetchOpts: number | CloudCodeFetchOpts = 2,
+): Promise<T> {
   const ideVersion = resolveClientIdeVersion(), base = useProductionUrl ? CLOUDCODE_PROD_URL : CLOUDCODE_DAILY_URL;
-  return cloudCodeFetch<T>(`${base}/v1internal:loadCodeAssist`, body, accessToken, {
+  return cloudCodeFetch<T>(`${base}/v1internal:loadCodeAssist`, body, accessToken, withConsumerTrackHeader({
     'User-Agent': `antigravity/${ideVersion} ${getOsName()}/${getArchName()} google-api-nodejs-client/${GOOGLE_API_CLIENT_VERSION}`,
     'x-goog-api-client': `gl-node/${NODE_VERSION}`, Accept: '*/*', 'Accept-Encoding': 'gzip, deflate, br',
-  }, 2);
+  }, consumerTrack), fetchOpts);
 }
 
 function isFreeOrStarterTier(tier?: LoadCodeAssistTier): boolean {
@@ -191,29 +330,58 @@ function sumAvailableCredits(credits?: AvailableCredit[]): number | undefined {
   return hasValid ? Math.round(total) : undefined;
 }
 
-async function loadProjectInfo(accessToken: string): Promise<ProjectInfo> {
-  const data1 = await loadCodeAssistRequest<LoadCodeAssistResponse>({ metadata: getCloudCodeMetadata(), mode: 'FULL_ELIGIBILITY_CHECK' }, accessToken);
-  const proj = data1.cloudaicompanionProject;
-  const projectId = typeof proj === 'string' && proj ? proj : (proj && typeof proj === 'object' ? proj.id : undefined);
-  const tierId = data1.paidTier?.id ? (data1.paidTier.name || data1.paidTier.id) : 'FREE';
-  const isPaid = Boolean(data1.paidTier?.id) && !isFreeOrStarterTier(data1.paidTier);
-
-  let availableAICredits: number | undefined;
-  let loadError: string | undefined;
-  if (projectId && isPaid) {
+async function loadProjectInfo(accessToken: string, initialConsumerTrack: boolean, allowConsumerRetry: boolean): Promise<ProjectInfo> {
+  let consumerTrack = initialConsumerTrack;
+  let data1 = await loadCodeAssistRequest<LoadCodeAssistResponse>(
+    { metadata: getCloudCodeMetadata(), mode: 'FULL_ELIGIBILITY_CHECK' },
+    accessToken,
+    false,
+    consumerTrack,
+  );
+  if (!consumerTrack && allowConsumerRetry && shouldRetryLoadProjectWithConsumerTrack(data1)) {
     try {
-      const data2 = await loadCodeAssistRequest<LoadCodeAssistResponse>(
-        { metadata: getCloudCodeMetadata(), mode: 'FULL_ELIGIBILITY_CHECK', cloudaicompanionProject: projectId },
+      const retried = await loadCodeAssistRequest<LoadCodeAssistResponse>(
+        { metadata: getCloudCodeMetadata(), mode: 'FULL_ELIGIBILITY_CHECK' },
         accessToken,
+        false,
         true,
       );
-      availableAICredits = sumAvailableCredits(data2.paidTier?.availableCredits);
+      if (extractProjectIdFromLoadResponse(retried) || retried.paidTier?.id || retried.currentTier?.id) {
+        data1 = retried;
+        consumerTrack = true;
+      }
     } catch (e) {
-      loadError = t('errCreditsFetch') + (e instanceof Error ? e.message : String(e));
-      console.warn('[UsageService]', loadError);
+      logWarn('usage.loadCodeAssist.consumerRetryFail', e instanceof Error ? e.message : String(e));
     }
   }
-  return { projectId, tierId, availableAICredits, loadError };
+
+  const projectId = extractProjectIdFromLoadResponse(data1);
+  if (projectId === CONSUMER_PROJECT_ID && allowConsumerRetry) consumerTrack = true;
+  const tierId = data1.paidTier?.id
+    ? (data1.paidTier.name || data1.paidTier.id)
+    : (data1.isWorkspaceUser === true ? 'ENTERPRISE' : 'FREE');
+  const isPaid = Boolean(data1.paidTier?.id) && !isFreeOrStarterTier(data1.paidTier);
+  const directCredits = sumAvailableCredits(data1.paidTier?.availableCredits);
+
+  // 若首次响应未含积分且为付费号，将 prod 积分查询挂为异步任务与配额摘要并行执行，避免串行拖慢 6~12s
+  let creditsTask: Promise<{ availableAICredits?: number; loadError?: string }> | undefined;
+  if (directCredits === undefined && projectId && isPaid) {
+    creditsTask = loadCodeAssistRequest<LoadCodeAssistResponse>(
+      { metadata: getCloudCodeMetadata(), mode: 'FULL_ELIGIBILITY_CHECK', cloudaicompanionProject: projectId },
+      accessToken,
+      true,
+      consumerTrack,
+      { maxRetries: 1, timeoutMs: CREDITS_TIMEOUT_MS },
+    ).then(
+      (data2) => ({ availableAICredits: sumAvailableCredits(data2.paidTier?.availableCredits) }),
+      (e) => {
+        const loadError = t('errCreditsFetch') + (e instanceof Error ? e.message : String(e));
+        console.warn('[UsageService]', loadError);
+        return { loadError };
+      },
+    );
+  }
+  return { projectId, tierId, availableAICredits: directCredits, consumerTrack, creditsTask };
 }
 
 const SUMMARY_BUCKET_MAP: Record<string, { family: 'claude' | 'gemini' | 'argon'; window: '5h' | 'weekly' }> = {
@@ -309,7 +477,6 @@ export async function fetchUsageFromLocalLs(email: string, deps: LocalLsQuotaDep
   const rawHubs = (deps.discoverHubs || discoverAliveHubDaemons)();
   const rpcPost = deps.rpcPost || daemonHubRpcPost;
 
-  // 按端口去重并并行探测 GetUserStatus，避免 Windows 下旧 PID 复用产生的死 hub_*.json 堵死前 4 个槽位
   const seenPorts = new Set<number>();
   const candidates: DaemonHubInfo[] = [];
   for (const h of rawHubs) {
@@ -320,60 +487,70 @@ export async function fetchUsageFromLocalLs(email: string, deps: LocalLsQuotaDep
   }
   if (candidates.length === 0) return null;
 
-  const statusResults = await Promise.allSettled(
-    candidates.map((hub) => rpcPost(hub, 'GetUserStatus', {}, LOCAL_LS_STATUS_TIMEOUT_MS) as Promise<LocalUserStatusResponse>),
-  );
-
-  for (let i = 0; i < candidates.length; i++) {
-    const settled = statusResults[i];
-    if (settled.status !== 'fulfilled') continue;
-    const userStatus = settled.value?.userStatus;
-    const hubEmail = typeof userStatus?.email === 'string' ? userStatus.email.trim().toLowerCase() : '';
-    if (!hubEmail || hubEmail !== targetLower) continue;
-
-    let summaryModels: ModelQuota[];
-    try {
-      const summaryRpc = (await rpcPost(candidates[i], 'RetrieveUserQuotaSummary', {}, LOCAL_LS_QUOTA_TIMEOUT_MS)) as { response?: QuotaSummaryResponse; groups?: QuotaSummaryResponse['groups'] };
-      summaryModels = extractQuotaFromSummary(summaryRpc?.response ?? { groups: summaryRpc?.groups });
-      if (summaryModels.length === 0) continue;
-    } catch { continue; }
-
-    const now = Date.now();
-    const userTier = userStatus?.userTier;
-    return {
-      minRemainingPercent: Math.min(...summaryModels.map((m) => m.remainingPercent)),
-      models: summaryModels,
-      tierId: userTier?.name || userTier?.id || userStatus?.planStatus?.planInfo?.planName || 'FREE',
-      tierCheckedAt: now,
-      availableAICredits: sumAvailableCredits(userTier?.availableCredits),
-      updatedAt: now,
+  // 并发竞速探测：首个匹配目标邮箱且读出有效配额的 Hub 立即返回，不再等待其余挂起/僵尸 Hub 超时
+  return new Promise<UsageSnapshot | null>((resolve) => {
+    let settled = false;
+    let remaining = candidates.length;
+    const finishMiss = () => {
+      remaining--;
+      if (!settled && remaining <= 0) { settled = true; resolve(null); }
     };
-  }
-  return null;
+    for (const hub of candidates) {
+      void (async () => {
+        try {
+          const statusRes = (await rpcPost(hub, 'GetUserStatus', {}, LOCAL_LS_STATUS_TIMEOUT_MS)) as LocalUserStatusResponse;
+          if (settled) return;
+          const userStatus = statusRes?.userStatus;
+          const hubEmail = typeof userStatus?.email === 'string' ? userStatus.email.trim().toLowerCase() : '';
+          if (!hubEmail || hubEmail !== targetLower) { finishMiss(); return; }
+          const summaryRpc = (await rpcPost(hub, 'RetrieveUserQuotaSummary', {}, LOCAL_LS_QUOTA_TIMEOUT_MS)) as { response?: QuotaSummaryResponse; groups?: QuotaSummaryResponse['groups'] };
+          if (settled) return;
+          const summaryModels = extractQuotaFromSummary(summaryRpc?.response ?? { groups: summaryRpc?.groups });
+          if (summaryModels.length === 0) { finishMiss(); return; }
+          const now = Date.now();
+          const userTier = userStatus?.userTier;
+          settled = true;
+          resolve({
+            minRemainingPercent: Math.min(...summaryModels.map((m) => m.remainingPercent)),
+            models: summaryModels,
+            tierId: userTier?.name || userTier?.id || userStatus?.planStatus?.planInfo?.planName || 'FREE',
+            tierCheckedAt: now,
+            availableAICredits: sumAvailableCredits(userTier?.availableCredits),
+            updatedAt: now,
+          });
+        } catch {
+          finishMiss();
+        }
+      })();
+    }
+  });
 }
 
 export interface FetchUsageOptions {
   existingTierId?: string;
   existingCredits?: number;
   existingTierCheckedAt?: number;
-  /** 强制重新查询 loadCodeAssist 刷新订阅档位与 AI 积分（单号手动刷新或旧快照带错误时开启） */
   forceTierRefresh?: boolean;
 }
 
 export async function fetchUsage(account: StoredAccount, opts: FetchUsageOptions = {}): Promise<UsageSnapshot> {
-  if (!account.accessToken && !account.refreshToken) throw new Error('No access token');
+  if (!account.accessToken && !account.refreshToken && !account.channelTokens) throw new Error('No access token');
   let accessToken = await ensureFreshToken(account);
+  const hasAnyRefresh = Boolean(account.refreshToken || (account.channelTokens && Object.values(account.channelTokens).some((c) => Boolean(c?.refreshToken))));
   const withAuthRetry = async <T>(fn: (tok: string) => Promise<T>): Promise<T> => {
     try { return await fn(accessToken); }
     catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (account.refreshToken && /AUTH_EXPIRED|HTTP 401\b/i.test(msg)) {
+      if (hasAnyRefresh && /AUTH_EXPIRED|HTTP 401\b/i.test(msg)) {
         const renewed = await ensureFreshToken(account, 60000, true);
         if (renewed && renewed !== accessToken) { accessToken = renewed; return fn(accessToken); }
       }
       throw err;
     }
   };
+
+  const allowConsumerTrack = !isGcpEnterpriseAccount(account);
+  let useConsumerTrack = shouldUseConsumerTrack(account, opts.existingTierId);
 
   let projectInfo: ProjectInfo;
   const tierAgeOk = typeof opts.existingTierCheckedAt === 'number'
@@ -382,49 +559,72 @@ export async function fetchUsage(account: StoredAccount, opts: FetchUsageOptions
   const canSkipProjectInfo = !opts.forceTierRefresh && Boolean(account.projectId) && Boolean(opts.existingTierId) && tierAgeOk;
   let tierCheckedAt = opts.existingTierCheckedAt;
   if (canSkipProjectInfo) {
-    projectInfo = { projectId: account.projectId, tierId: opts.existingTierId!, availableAICredits: opts.existingCredits };
+    projectInfo = { projectId: account.projectId, tierId: opts.existingTierId!, availableAICredits: opts.existingCredits, consumerTrack: useConsumerTrack };
   } else {
-    projectInfo = await withAuthRetry((tok) => loadProjectInfo(tok));
+    projectInfo = await withAuthRetry((tok) => loadProjectInfo(tok, useConsumerTrack, allowConsumerTrack));
+    useConsumerTrack = Boolean(projectInfo.consumerTrack);
     tierCheckedAt = Date.now();
     if (projectInfo.projectId && projectInfo.projectId !== account.projectId) {
       account.projectId = projectInfo.projectId;
       accountStore.update(account.email, { projectId: projectInfo.projectId });
     }
   }
+  if (allowConsumerTrack && projectInfo.projectId === CONSUMER_PROJECT_ID) useConsumerTrack = true;
 
   const ideVer = resolveClientIdeVersion();
   const payload = projectInfo.projectId ? { project: projectInfo.projectId } : {};
-  let snapshot: UsageSnapshot;
-  try {
-    const summary = await withAuthRetry((tok) =>
-      cloudCodeFetch<QuotaSummaryResponse>(
-        `${CLOUDCODE_DAILY_URL}/v1internal:retrieveUserQuotaSummary`, payload, tok,
-        { 'User-Agent': `antigravity/${ideVer} (aidev_client; os_type=${getOsName()}; arch=${getArchName()}; cl=${SUMMARY_CLIENT_ID})` }, 2,
-      ));
-    const summaryModels = extractQuotaFromSummary(summary);
-    if (summaryModels.length === 0) throw new Error(t('usNoQuotaBuckets'));
-    snapshot = { minRemainingPercent: Math.min(...summaryModels.map((m) => m.remainingPercent)), models: summaryModels, updatedAt: Date.now() };
-  } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    if (AUTH_FAIL_PATTERN.test(reason) || TOS_BAN_PATTERN.test(reason)) throw e;
-    console.warn('[UsageService] 周限摘要获取失败，退回模型级推断:', reason);
-    const modelsResponse = await withAuthRetry((tok) => cloudCodeFetch<CloudCodeQuotaResponse>(
-      `${CLOUDCODE_DAILY_URL}/v1internal:fetchAvailableModels`, payload, tok,
-      { 'User-Agent': `antigravity/${ideVer} ${getOsName()}/${getArchName()}` }, 2,
-    ));
-    snapshot = extractQuotaFromModels(modelsResponse.models);
-    snapshot.loadError = t('errQuotaSummaryFallback') + reason;
-  }
+  const postQuotaWithTrackRetry = async <T>(url: string, baseHeaders: Record<string, string>): Promise<T> => {
+    try {
+      return await withAuthRetry((tok) => cloudCodeFetch<T>(url, payload, tok, withConsumerTrackHeader(baseHeaders, useConsumerTrack), 2));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!useConsumerTrack && allowConsumerTrack && isSubscriptionTrackMismatchError(reason)) {
+        useConsumerTrack = true;
+        return await withAuthRetry((tok) => cloudCodeFetch<T>(url, payload, tok, withConsumerTrackHeader(baseHeaders, true), 2));
+      }
+      throw err;
+    }
+  };
+
+  const fetchQuotaTask = async (): Promise<UsageSnapshot> => {
+    try {
+      const summary = await postQuotaWithTrackRetry<QuotaSummaryResponse>(
+        `${CLOUDCODE_DAILY_URL}/v1internal:retrieveUserQuotaSummary`,
+        { 'User-Agent': `antigravity/${ideVer} (aidev_client; os_type=${getOsName()}; arch=${getArchName()}; cl=${SUMMARY_CLIENT_ID})` },
+      );
+      const summaryModels = extractQuotaFromSummary(summary);
+      if (summaryModels.length === 0) throw new Error(t('usNoQuotaBuckets'));
+      return { minRemainingPercent: Math.min(...summaryModels.map((m) => m.remainingPercent)), models: summaryModels, updatedAt: Date.now() };
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      if (AUTH_FAIL_PATTERN.test(reason) || TOS_BAN_PATTERN.test(reason)) throw e;
+      console.warn('[UsageService] 周限摘要获取失败，退回模型级推断:', reason);
+      const modelsResponse = await postQuotaWithTrackRetry<CloudCodeQuotaResponse>(
+        `${CLOUDCODE_DAILY_URL}/v1internal:fetchAvailableModels`,
+        { 'User-Agent': `antigravity/${ideVer} ${getOsName()}/${getArchName()}` },
+      );
+      const fallback = extractQuotaFromModels(modelsResponse.models);
+      fallback.loadError = t('errQuotaSummaryFallback') + reason;
+      return fallback;
+    }
+  };
+
+  const [snapshot, creditsRes] = await Promise.all([
+    fetchQuotaTask(),
+    projectInfo.creditsTask ?? Promise.resolve(undefined),
+  ]);
 
   snapshot.tierId = projectInfo.tierId;
   snapshot.tierCheckedAt = tierCheckedAt;
-  snapshot.availableAICredits = projectInfo.availableAICredits;
-  if (projectInfo.loadError) snapshot.loadError = snapshot.loadError ? `${snapshot.loadError}；${projectInfo.loadError}` : projectInfo.loadError;
+  snapshot.availableAICredits = creditsRes ? creditsRes.availableAICredits : projectInfo.availableAICredits;
+  const creditsErr = creditsRes?.loadError || projectInfo.loadError;
+  if (creditsErr) snapshot.loadError = snapshot.loadError ? `${snapshot.loadError}；${creditsErr}` : creditsErr;
   if (snapshot.models.length === 0 && !snapshot.loadError) snapshot.loadError = t('usNoQuotaModels');
   return snapshot;
 }
 
 const TOS_BAN_PATTERN = /tos_violation|violation of terms of service|disabled in this account/i;
+const VALIDATION_CHALLENGE_PATTERN = /validation_required|account_verification|verify your account|validation_url/i;
 const AUTH_FAIL_PATTERN = /auth_expired|invalid_grant|invalid_credentials|unauthenticated|http 401\b|no access token/i;
 const NETWORK_FAIL_PATTERN = /fetch failed|und_err_|econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|socket hang up|network (error|unavailable|unreachable)|proxy|tls|ssl|certificate|timeout|timed out|aborted|abort/i;
 

@@ -35,8 +35,8 @@ function tl(key) {
 let accounts = [], currentEmail = '', searchTerm = '', activeFilter = 'all';
 let filterTags = new Set(), filterPlans = new Set();
 let sortBy = 'recommend', sortDir = 'desc', pageSize = 20, currentPage = 1;
-let privacyMode = false, selectMode = false, statsCollapsed = false;
-let tagEditMode = null, tagEditEmail = null, tagEditBatchEmails = null, tagEditPendingTags = [];
+let privacyMode = false, selectMode = false, statsCollapsed = false, legacyBannerDismissed = false;
+let tagEditMode = null, tagEditEmail = null, tagEditBatchEmails = null, tagEditPendingTags = [], pendingLegacySwitchEmail = null;
 const selectedEmails = new Set(), refreshingEmails = new Set();
 let cardViewMode = 'classic', showCardTokens = true, perAccountTokens = {}, lastTodayStats = null, settingsLoaded = false;
 const sameEmail = (a, b) => !!a && !!b && String(a).toLowerCase() === String(b).toLowerCase();
@@ -51,6 +51,7 @@ const patchState = (patch) => { try { vscode.setState(Object.assign(readState(),
   if (st._sortDir === 'asc' || st._sortDir === 'desc') sortDir = st._sortDir;
   if ([0, 10, 20, 50].includes(st._pageSize)) pageSize = st._pageSize;
   if (typeof st._statsCollapsed === 'boolean') statsCollapsed = st._statsCollapsed;
+  if (typeof st._legacyBannerDismissed === 'boolean') legacyBannerDismissed = st._legacyBannerDismissed;
 })();
 
 const persistViewPrefs = () => patchState({ _sortBy: sortBy, _sortDir: sortDir, _pageSize: pageSize, _statsCollapsed: statsCollapsed });
@@ -179,7 +180,7 @@ function markEmailRefreshing(email, onFlag) {
     refreshingTimers.set(low, setTimeout(() => { refreshingEmails.delete(low); refreshingTimers.delete(low); renderAccounts(); }, 60000));
   } else refreshingEmails.delete(low);
 }
-const refreshUsage = (btn, email) => { toggleRefreshSpin(btn, true); markEmailRefreshing(email, true); vscode.postMessage({ type: 'refreshUsage', email }); };
+const refreshUsage = (btn, email) => { toggleRefreshSpin(btn, true); markEmailRefreshing(email, true); renderAccounts(); vscode.postMessage({ type: 'refreshUsage', email }); };
 
 // 添加账号弹窗 + 搜索/排序/隐私/导出
 const setAddModal = (open) => setHid('addAccountModal', !open);
@@ -499,7 +500,18 @@ function setAuthWaitBar(action, active) {
 }
 
 // ── Google OAuth 弹窗 ──
-let oauthElapsedTimer = null, oauthStartedAt = 0, oauthCopyResetTimer = null, oauthSubmitting = false;
+let oauthElapsedTimer = null, oauthStartedAt = 0, oauthCopyResetTimer = null, oauthSubmitting = false, oauthChannel = 'unified';
+function syncOAuthChannelUI(ch) {
+  oauthChannel = (ch === 'personal' || ch === 'gcp') ? ch : 'unified';
+  const isPersonal = oauthChannel === 'personal', isGcp = oauthChannel === 'gcp';
+  const btnPer = $('oauthChPersonal'), btnUni = $('oauthChUnified');
+  if (btnPer) { btnPer.classList.toggle('is-active', isPersonal); btnPer.setAttribute('aria-selected', isPersonal ? 'true' : 'false'); }
+  if (btnUni) { btnUni.classList.toggle('is-active', !isPersonal); btnUni.setAttribute('aria-selected', !isPersonal ? 'true' : 'false'); }
+  if ($('oauthGcpRow')) $('oauthGcpRow').hidden = isPersonal;
+  if ($('oauthGcpCheck')) $('oauthGcpCheck').checked = isGcp;
+  setTxt('oauthTipTitle', isPersonal ? tl('oauthTipPersonalTitle') : (isGcp ? tl('oauthTipGcpTitle') : tl('oauthTipUnifiedTitle')));
+  setTxt('oauthTipDesc', isPersonal ? tl('oauthTipPersonalDesc') : (isGcp ? tl('oauthTipGcpDesc') : tl('oauthTipUnifiedDesc')));
+}
 function resetOAuthSubmitBtn() { oauthSubmitting = false; if ($('oauthSubmitBtn')) $('oauthSubmitBtn').disabled = false; if ($('oauthSubmitText')) $('oauthSubmitText').textContent = tl('oauthSubmitCallback'); }
 function setOAuthCopyIconState(copied) {
   const btn = $('oauthCopyBtn');
@@ -529,6 +541,7 @@ function closeOAuthModalLocal() {
 function handleOAuthSessionMsg(msg) {
   if (!msg || !msg.active) { closeOAuthModalLocal(); return; }
   if (!$('oauthModal')) return;
+  syncOAuthChannelUI(msg.channel || oauthChannel);
   if ($('oauthAuthUrl')) $('oauthAuthUrl').value = msg.authUrl || '';
   if ($('oauthCallbackInput')) $('oauthCallbackInput').value = '';
   setOAuthError(''); resetOAuthSubmitBtn(); setOAuthCopyIconState(false);
@@ -541,6 +554,11 @@ function handleOAuthSessionMsg(msg) {
 }
 (function bindOAuthModal() {
   const cancelFlow = () => { closeOAuthModalLocal(); vscode.postMessage({ type: 'oauthCancel' }); };
+  const restartWithChannel = (nextCh) => {
+    syncOAuthChannelUI(nextCh);
+    setOAuthError('');
+    vscode.postMessage({ type: 'oauthLogin', openBrowser: false, copyUrl: false, channel: oauthChannel });
+  };
   const submitCb = () => {
     if (oauthSubmitting) return;
     oauthSubmitting = true; setOAuthError('');
@@ -549,9 +567,12 @@ function handleOAuthSessionMsg(msg) {
     vscode.postMessage({ type: 'oauthSubmitCallback', callbackUrl: $('oauthCallbackInput')?.value || '' });
   };
   bindOverlayClose('oauthModal', ['oauthModalClose', 'oauthCancelBtn'], cancelFlow);
+  on('oauthChPersonal', 'click', () => { if (oauthChannel !== 'personal') restartWithChannel('personal'); });
+  on('oauthChUnified', 'click', () => { if (oauthChannel === 'personal') restartWithChannel($('oauthGcpCheck')?.checked ? 'gcp' : 'unified'); });
+  on('oauthGcpCheck', 'change', (e) => { if (oauthChannel !== 'personal') restartWithChannel(e.target.checked ? 'gcp' : 'unified'); });
   on('oauthCopyBtn', 'click', () => { $('oauthAuthUrl')?.select(); vscode.postMessage({ type: 'oauthCopyUrl' }); });
   on('oauthOpenBrowserBtn', 'click', () => vscode.postMessage({ type: 'oauthOpenBrowser' }));
-  on('oauthRegenerateBtn', 'click', () => { setOAuthError(''); vscode.postMessage({ type: 'oauthLogin', openBrowser: false, copyUrl: false }); });
+  on('oauthRegenerateBtn', 'click', () => restartWithChannel(oauthChannel));
   on('oauthSubmitBtn', 'click', submitCb);
   on('oauthAuthUrl', 'click', () => $('oauthAuthUrl')?.select());
   on('oauthCallbackInput', 'input', () => setOAuthError(''));
@@ -918,10 +939,30 @@ const compactResetShort = (iso) => {
   return d > 0 ? d + 'd' + (h % 24) + 'h' : (h > 0 ? h + 'h' + (m % 60) + 'm' : m + 'm');
 };
 
+function renderLegacyOauthBanner() {
+  const banner = $('legacyOauthBanner');
+  if (!banner) return;
+  const legacyCount = accounts.filter(a => !a.disabled && (a._channelBadge || 'personal') === 'personal').length;
+  if (legacyCount === 0) {
+    if (legacyBannerDismissed) { legacyBannerDismissed = false; patchState({ _legacyBannerDismissed: false }); }
+    banner.hidden = true;
+    return;
+  }
+  if (legacyBannerDismissed) { banner.hidden = true; return; }
+  setTxt('legacyBannerTitle', tl('legacyBannerTitle', legacyCount));
+  banner.hidden = false;
+}
+on('legacyBannerClose', 'click', () => {
+  legacyBannerDismissed = true;
+  patchState({ _legacyBannerDismissed: true });
+  setHid('legacyOauthBanner', true);
+});
+
 function renderAccounts() {
   const grid = $('accountGrid'), empty = $('emptyState');
   if (!grid || !empty) return;
   try {
+    renderLegacyOauthBanner();
     renderActiveFilterBar();
     const hasActiveFilters = Boolean(searchTerm || activeFilter !== 'all' || filterTags.size > 0 || filterPlans.size > 0);
     const filtered = getVisibleAccounts().sort((a, b) => {
@@ -962,7 +1003,12 @@ function renderAccounts() {
       const models = (usage && usage.models) || [];
       const updatedAtTs = usage && typeof usage.updatedAt === 'number' && Number.isFinite(usage.updatedAt) ? usage.updatedAt : 0;
       const isStaleUsage = updatedAtTs > 0 && Date.now() - updatedAtTs >= STALE_SYNC_AGE_MS;
+      const isRef = refreshingEmails.has(rawEmail.toLowerCase());
+      const refreshingNoteHtml = isRef
+        ? '<div class="quota-refreshing-note"><span class="quota-refresh-spin"></span>' + escHtml(tl('quotaRefreshing')) + '</div>'
+        : '';
       const cacheNoteHtml = () => {
+        if (isRef) return refreshingNoteHtml;
         if (a._usageError) {
           const cachedAt = updatedAtTs > 0
             ? (isStaleUsage ? formatRelativeSync(updatedAtTs) : new Date(updatedAtTs).toLocaleTimeString())
@@ -1000,7 +1046,7 @@ function renderAccounts() {
       } else if (models.length > 0) {
         quotasHtml = renderClassicModels() + cacheNoteHtml();
       } else {
-        const loadErrorHtml = a._usageError ? '<div class="quota-load-error">' + escHtml(String(a._usageError)) + '</div>' : '';
+        const loadErrorHtml = isRef ? refreshingNoteHtml : (a._usageError ? '<div class="quota-load-error">' + escHtml(String(a._usageError)) + '</div>' : '');
         const phHtml = cardViewMode === 'compact'
           ? ['Claude', 'Gemini'].map(name => '<div class="grid-quota-compact-row" style="opacity:0.45;"><span class="grid-quota-compact-name">' + escHtml(name) + '</span><div class="grid-quota-compact-bar"><div class="quota-bar-fill" style="width:0%"></div></div><span class="grid-quota-compact-vals">—</span></div>').join('')
           : ['Claude ' + tl('quota5h'), 'Claude ' + tl('quotaWeekly'), 'Gemini ' + tl('quota5h'), 'Gemini ' + tl('quotaWeekly')].map(label => '<div class="grid-quota-item" style="opacity:0.45;"><div class="grid-quota-head"><span class="grid-quota-label">' + escHtml(label) + '</span><span class="grid-quota-val">—</span></div><div class="quota-bar"><div class="quota-bar-fill" style="width:0%"></div></div></div>').join('');
@@ -1009,6 +1055,15 @@ function renderAccounts() {
 
       const creditNum = usage && typeof usage.availableAICredits === 'number' && Number.isFinite(usage.availableAICredits) && usage.availableAICredits > 0 ? usage.availableAICredits : 0;
       const creditChipHtml = creditNum > 0 ? `<span class="grid-credit-chip"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v10"/><path d="M15 9.5c0-1.1-1.3-2-3-2s-3 .9-3 2 1.3 1.8 3 2.2 3 1.1 3 2.3-1.3 2-3 2-3-.9-3-2"/></svg>${escHtml(Number.isInteger(creditNum) ? String(creditNum) : creditNum.toFixed(1))}</span>` : '';
+
+      const chBadge = a._channelBadge || 'personal';
+      const channelChipHtml = chBadge === 'dual'
+        ? `<span class="grid-channel-chip is-dual" title="${attrEsc(tl('channelDualTip'))}">${escHtml(tl('channelDual'))}</span>`
+        : chBadge === 'unified'
+          ? `<span class="grid-channel-chip is-unified" title="${attrEsc(tl('channelUnifiedTip'))}">${escHtml(tl('channelUnified'))}</span>`
+          : chBadge === 'gcp'
+            ? `<span class="grid-channel-chip is-gcp" title="${attrEsc(tl('channelGcpTip'))}">${escHtml(tl('channelGcp'))}</span>`
+            : `<button type="button" class="grid-channel-chip is-legacy" data-action="reauth-unified" data-email="${safeEmail}" title="${attrEsc(tl('channelLegacyTip'))}">${escHtml(tl('channelLegacy'))}</button>`;
 
       const tokStat = showCardTokens ? perAccountTokens[rawEmail.toLowerCase()] : null;
       let cardTokensHtml = '';
@@ -1025,7 +1080,7 @@ function renderAccounts() {
       const cardTagsHtml = accTags.slice(0, 2).map(t => `<button type="button" class="grid-tag-chip${filterTags.has(t) ? ' is-active' : ''}" data-action="toggle-tag-filter" data-tag="${attrEsc(t)}" title="${attrEsc(t)}">${escHtml(t)}</button>`).join('')
         + (accTags.length > 2 ? `<span class="grid-tag-more" title="${attrEsc(accTags.slice(2).join(', '))}">+${accTags.length - 2}</span>` : '');
 
-      const sig = cardSig(a), isRef = refreshingEmails.has(rawEmail.toLowerCase());
+      const sig = cardSig(a);
       const leftAct = isCurrent
         ? `<span class="grid-current-label"><span style="color:#3fb950">●</span> ${escHtml(tl('inUse'))}</span>`
         : (sameEmail(switchingEmail, rawEmail)
@@ -1035,7 +1090,7 @@ function renderAccounts() {
       const html = `<div class="grid-card${isCurrent ? ' is-active' : ''}${selectedEmails.has(rawEmail) ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${a.health?.status === 'banned' ? ' is-banned' : ''}${selectMode ? ' is-select-mode' : ''}" data-email="${safeEmail}" data-sig="${attrEsc(sig)}">`
         + (selectMode ? `<div class="grid-check-col"><input type="checkbox" class="grid-check-input" data-email="${safeEmail}"${selectedEmails.has(rawEmail) ? ' checked' : ''}></div>` : '')
         + `<div class="grid-card-head"><div class="grid-card-email" title="${emailTitle}">${showEmail}</div>${isCurrent ? `<span class="grid-active-tag">${escHtml(tl('current'))}</span>` : ''}${isDisabled ? `<span class="grid-disabled-tag">${escHtml(tl('disabledTag'))}</span>` : ''}</div>`
-        + `<div class="grid-card-meta"><span class="grid-plan-chip ${tierClass}">${planChipIcon(tierClass)}${escHtml(tierLabel)}</span>${creditChipHtml}${cardTagsHtml}</div>`
+        + `<div class="grid-card-meta"><span class="grid-plan-chip ${tierClass}">${planChipIcon(tierClass)}${escHtml(tierLabel)}</span>${channelChipHtml}${creditChipHtml}${cardTagsHtml}</div>`
         + `<div class="grid-card-quotas">${quotasHtml}</div>${cardTokensHtml}`
         + `<div class="grid-card-actions">${leftAct}${healthPillHtml(a)}<div class="grid-actions-right">`
         + `<button type="button" class="icon-btn" data-action="edit-tags" data-email="${safeEmail}" title="${attrEsc(tl('editTagsT'))}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>`
@@ -1061,7 +1116,7 @@ function cardSig(a) {
     ts ? `${ts.todayTokens}:${ts.todayWeighted || 0}:${ts.todayCostUsd || 0}:${ts.totalTokens}:${ts.totalWeighted || 0}:${ts.totalCostUsd}` : '',
     sameEmail(switchingEmail, a.email) ? 'self' : (switchingEmail ? 'busy' : 'idle'),
     selectedEmails.has(a.email) ? 1 : 0, selectMode ? 1 : 0, refreshingEmails.has(a.email.toLowerCase()) ? 1 : 0,
-    u.tierId || '', u.loadError || '', a._usageError || '',
+    u.tierId || '', u.loadError || '', a._usageError || '', a._channelBadge || '',
     a.health ? `${a.health.status}:${a.health.checkedAt || ''}:${a.health.detail || ''}` : '',
     (u.models || []).map(m => `${m.modelId || ''}:${m.remainingPercent}:${m.resetTime || ''}`).join(','),
     getAccTags(a).join('|'), [...filterTags].sort().join(','), a.name || '', a.importMeta?.importedAt || '',
@@ -1101,8 +1156,34 @@ function clearSwitchingState() {
   if (switchingTimeoutId) { clearTimeout(switchingTimeoutId); switchingTimeoutId = null; }
   switchingEmail = null; switchingStartedAt = 0;
 }
-function setCurrent(email) {
+function closeLegacySwitchModal() {
+  pendingLegacySwitchEmail = null;
+  setHid('legacySwitchModal', true);
+}
+function openLegacySwitchModal(email) {
+  pendingLegacySwitchEmail = email;
+  setTxt('legacySwitchEmail', displayEmail(email));
+  setHid('legacySwitchModal', false);
+}
+bindOverlayClose('legacySwitchModal', ['legacySwitchClose'], closeLegacySwitchModal);
+on('legacySwitchProceedBtn', 'click', () => {
+  const em = pendingLegacySwitchEmail;
+  closeLegacySwitchModal();
+  if (em) setCurrent(em, true);
+});
+on('legacySwitchReauthBtn', 'click', () => {
+  closeLegacySwitchModal();
+  syncOAuthChannelUI('unified');
+  vscode.postMessage({ type: 'oauthLogin', openBrowser: false, copyUrl: false, channel: 'unified' });
+});
+
+function setCurrent(email, skipLegacyConfirm) {
   if (switchingEmail) return;
+  const target = accounts.find(a => sameEmail(a.email, email));
+  if (!skipLegacyConfirm && target && (target._channelBadge || 'personal') === 'personal') {
+    openLegacySwitchModal(email);
+    return;
+  }
   clearSwitchingState(); switchingEmail = email; switchingStartedAt = Date.now(); renderAccounts();
   switchingTimer = setInterval(() => {
     const el = document.querySelector('.grid-switch-btn.is-loading .switch-elapsed');
@@ -1120,6 +1201,7 @@ on('accountGrid', 'click', (e) => {
   if (!actEl || actEl.disabled) return;
   const { action, email = '', tag = '' } = actEl.dataset;
   if (action === 'toggle-tag-filter') { e.stopPropagation(); toggleTagFilter(tag); }
+  else if (action === 'reauth-unified') { syncOAuthChannelUI('unified'); vscode.postMessage({ type: 'oauthLogin', openBrowser: false, copyUrl: false, channel: 'unified' }); }
   else if (action === 'open-account-tokens' && email) vscode.postMessage({ type: 'openStatsPanel', tab: 'tokens', account: email });
   else if (action === 'switch' && email) setCurrent(email);
   else if (action === 'edit-tags' && email) openTagEditModal(email);
@@ -1180,6 +1262,7 @@ window.addEventListener('message', e => {
     } else {
       markEmailRefreshing(msg.email, false);
       document.querySelectorAll('.icon-btn.is-refresh').forEach(el => { if (sameEmail(el.dataset.refreshEmail, msg.email)) toggleRefreshSpin(el, false); });
+      renderAccounts();
     }
   }
   else if (msg.type === 'ask') showAsk(msg);
